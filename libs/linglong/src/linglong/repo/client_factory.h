@@ -10,6 +10,8 @@ extern "C" {
 #include "api/ClientAPI.h"
 }
 
+#include "linglong/utils/perf.h"
+
 #include <QEventLoop>
 
 #include <memory>
@@ -34,6 +36,7 @@ public:
         R *response = nullptr;
         std::thread t(
           [&loop, &func, &response](apiClient_t *client, Args... args) {
+              PERF_TIMER("ClientAPIWrapper::syncRun");
               response = func(client, args...);
               loop.exit();
           },

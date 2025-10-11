@@ -3337,6 +3337,7 @@ utils::error::Result<std::filesystem::path> Cli::ensureCache(runtime::RunContext
 void Cli::updateAM() noexcept
 {
     // NOTE: make sure AM refresh the cache of desktop
+    /*
     if ((QSysInfo::productType() == "Deepin" || QSysInfo::productType() == "deepin")
         && this->taskState.state == linglong::api::types::v1::State::Succeed) {
         QDBusConnection conn = QDBusConnection::systemBus();
@@ -3354,6 +3355,7 @@ void Cli::updateAM() noexcept
                  reply.error().message().toStdString());
         }
     }
+    */
 }
 
 int Cli::inspect(CLI::App *app, const InspectOptions &options)

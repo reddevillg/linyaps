@@ -9,19 +9,21 @@ set -e
 
 cd "$(git rev-parse --show-toplevel)" || exit 255
 
-builddir=build-generate-coverage
+builddir=build-coverage
 
-export CXXFLAGS="$CXXFLAGS --coverage -g -O0"
+#export CXXFLAGS="$CXXFLAGS --coverage -g -O0"
 
-command -v ccache &> /dev/null && {
-    USE_CCACHE=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-}
+#command -v ccache &>/dev/null && {
+#        USE_CCACHE=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+#}
 
-# shellcheck disable=SC2086
-cmake --fresh -B "$builddir" -S . "$USE_CCACHE" || exit 255
+## shellcheck disable=SC2086
+#cmake --fresh -B "$builddir" -S . "$USE_CCACHE" || exit 255
+cmake --preset coverage --fresh
 
 NUM_JOBS=${NUM_JOBS:-$(nproc)}
-cmake --build "$builddir" -j "$NUM_JOBS" || exit 255
+#cmake --build "$builddir" -j "$NUM_JOBS" || exit 255
+cmake --build ${builddir} -j "$NUM_JOBS" #--target linglong__linglong__ll-tests
 
 # 用cmake会执行多次SetUpTestSuite
 # cmake --build "$builddir" -t test -- ARGS="--output-on-failure"
@@ -40,13 +42,15 @@ fi
 mkdir -p "$builddir"/report || exit 255
 
 gcovr \
+    --gcov-executable /opt/gcc-10/bin/gcov \
+    --filter "apps/.*" \
+    --filter "libs/cdi/.*" \
+    --filter "libs/cdi_drv/.*" \
     --filter "libs/common/.*" \
     --filter "libs/oci-cfg-generators/.*" \
     --filter "libs/utils/.*" \
     --filter "libs/linglong/src/.*" \
-    --html-nested "$builddir"/report/index.html \
-    --xml "$builddir"/report/index.xml \
-    --print-summary
+    --html-details -o $builddir/report/index.html
 
 if command -v xdg-open &> /dev/null; then
     echo "use xdg-open $builddir/report/index.html to view coverage report"

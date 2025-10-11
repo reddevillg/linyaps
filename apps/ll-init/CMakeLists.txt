@@ -20,5 +20,8 @@ pfl_add_executable(
 set(LL_INIT_TARGET)
 
 get_real_target_name(LL_INIT_TARGET linglong::ll-init)
+
+string(REPLACE "-fsanitize=address" "" CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS}")
+
 target_link_options(${LL_INIT_TARGET} PRIVATE -static -static-libgcc
                     -static-libstdc++)

@@ -20,11 +20,28 @@
             "displayName": "Debug configuration",
             "description": "Configure linglong for development and debugging.",
             "binaryDir": "${sourceDir}/build",
+            "environment": {
+                "CCACHE_BASEDIR": "${sourceDir}"
+            },
             "cacheVariables": {
-                "CMAKE_CXX_FLAGS": "-Wall -Wextra -Wpedantic -Wno-c++20-extensions -Wno-pessimizing-move -Og -g -fsanitize=undefined",
+                "CMAKE_CXX_FLAGS": "-Wall -Wextra -Wno-missing-field-initializers -O0 -g3 -fsanitize=undefined -ffile-prefix-map=${sourceDir}=.",
                 "CMAKE_EXPORT_COMPILE_COMMANDS": true,
                 "ENABLE_TESTING": true,
-                "CMAKE_INSTALL_PREFIX": "/usr"
+                "ENABLE_CPM": "OFF",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+            }
+        },
+        {
+            "name": "coverage",
+            "displayName": "Debug configuration",
+            "description": "Configure linglong for development and debugging.",
+            "binaryDir": "${sourceDir}/build-coverage",
+            "cacheVariables": {
+                "CMAKE_CXX_FLAGS": "-Wall -Wextra -Wno-missing-field-initializers --coverage -O0 -fsanitize=undefined",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+                "ENABLE_TESTING": true,
+                "ENABLE_CPM": "OFF",
+                "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
             }
         },
         {

@@ -523,7 +523,6 @@ pfl_add_libraries(
   ll-cli
   ll-cdi-drv
   ll-package-manager
-  llpkg
   ll-driver-detect)
 
 if(ENABLE_LINGLONG_APP_BUILDER_UTILS)

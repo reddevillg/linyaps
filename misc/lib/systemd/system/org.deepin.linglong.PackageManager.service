@@ -11,6 +11,7 @@ User=@LINGLONG_USERNAME@
 Group=@LINGLONG_USERNAME@
 BusName=org.deepin.linglong.PackageManager1
 ExecStart=@CMAKE_INSTALL_FULL_LIBEXECDIR@/linglong/ll-package-manager
+Environment="LINYAPS_LOG_LEVEL=debug" "LINYAPS_BACKTRACE=1" "ASAN_OPTIONS=fast_unwind_on_malloc=false" "LINGLONG_DEFERRED_TIMEOUT=30" "LINGLONG_DEBUG=1"
 
 # 安全隔离配置
 PrivateTmp=yes
