@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2022 UnionTech Software Technology Co., Ltd.
+ * SPDX-FileCopyrightText: 2022 - 2026 UnionTech Software Technology Co., Ltd.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -35,25 +35,17 @@ public:
     LayerFile(LayerFile &&) = delete;
     LayerFile &operator=(const LayerFile &) = delete;
     LayerFile &operator=(LayerFile &&) = delete;
-    ~LayerFile() override;
 
     utils::error::Result<api::types::v1::LayerInfo> metaInfo() noexcept;
 
     utils::error::Result<quint32> binaryDataOffset() noexcept;
 
-    utils::error::Result<void> saveTo(const QString &destination) noexcept;
-
-    // NOTE: Maybe should be removed. and use QTemporaryFile
-    void setCleanStatus(bool status) noexcept;
-
-    static utils::error::Result<QSharedPointer<LayerFile>> New(int fd) noexcept;
     static utils::error::Result<QSharedPointer<LayerFile>> New(const QString &path) noexcept;
 
 private:
     LayerFile() = default;
     utils::error::Result<quint32> metaInfoLength();
 
-    bool cleanup = false;
     quint32 metaInfoLengthValue = 0;
 };
 

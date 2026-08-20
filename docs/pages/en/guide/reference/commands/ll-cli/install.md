@@ -13,7 +13,7 @@ ll\-cli\-install - Install applications or runtimes
 
 ## DESCRIPTION
 
-The `ll-cli install` command is used to install Linyaps applications. This command supports installing applications or runtimes through application names, .layer files, or .uab files.
+The `ll-cli install` command is used to install Linyaps applications. This command supports installing applications or runtimes through application names or .uab files.
 
 ## OPTIONS
 
@@ -41,7 +41,7 @@ The `ll-cli install` command is used to install Linyaps applications. This comma
 ## POSITIONAL ARGUMENTS
 
 **APP** _TEXT_ _REQUIRED_
-: Specify application name, can also be .uab or .layer file
+: Specify application name, can also be a .uab file
 
 ## EXAMPLES
 
@@ -49,12 +49,6 @@ Install application through application name:
 
 ```bash
 ll-cli install org.deepin.demo
-```
-
-Install application through Linyaps .layer file:
-
-```bash
-ll-cli install demo_0.0.0.1_x86_64_binary.layer
 ```
 
 Install application through Linyaps .uab file:

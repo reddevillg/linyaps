@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2022 UnionTech Software Technology Co., Ltd.
+ * SPDX-FileCopyrightText: 2022 - 2026 UnionTech Software Technology Co., Ltd.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -8,43 +8,19 @@
 
 #include "linglong/api/types/v1/Generators.hpp" // IWYU pragma: keep
 #include "linglong/api/types/v1/LayerInfo.hpp"
-#include "linglong/common/error.h"
-#include "linglong/common/formatter.h"
 #include "linglong/utils/error/error.h"
 #include "linglong/utils/log/formatter.h" // IWYU pragma: keep
 #include "linglong/utils/serialize/json.h"
 
 #include <QDataStream>
-#include <QFileInfo>
-
-#include <fcntl.h>
 
 namespace linglong::package {
 
 using nlohmann::json;
 
-LayerFile::~LayerFile()
-{
-    if (this->cleanup) {
-        this->remove();
-    }
-}
-
 utils::error::Result<QSharedPointer<LayerFile>> LayerFile::New(const QString &path) noexcept
 {
-    LINGLONG_TRACE("install layer file from path")
-    auto fd = ::open(path.toLocal8Bit(), O_RDONLY);
-    if (fd < 0) {
-        return LINGLONG_ERR(
-          fmt::format("failed to open {}: {}", path, common::error::errorString(errno)));
-    }
-
-    return New(fd);
-}
-
-utils::error::Result<QSharedPointer<LayerFile>> LayerFile::New(int fd) noexcept
-{
-    LINGLONG_TRACE("install layer file from file descriptor")
+    LINGLONG_TRACE("open layer file from path")
 
     struct helper : public LayerFile
     {
@@ -55,8 +31,9 @@ utils::error::Result<QSharedPointer<LayerFile>> LayerFile::New(int fd) noexcept
         return LINGLONG_ERR("failed to create LayerFile object");
     }
 
-    if (!file->open(fd, QIODevice::ReadOnly, FileHandleFlag::AutoCloseHandle)) {
-        return LINGLONG_ERR("open layer failed");
+    file->setFileName(path);
+    if (!file->open(QIODevice::ReadOnly)) {
+        return LINGLONG_ERR(file->errorString().toStdString());
     }
 
     const auto &number = magicNumber();
@@ -65,11 +42,6 @@ utils::error::Result<QSharedPointer<LayerFile>> LayerFile::New(int fd) noexcept
     }
 
     return file;
-}
-
-void LayerFile::setCleanStatus(bool status) noexcept
-{
-    this->cleanup = status;
 }
 
 utils::error::Result<api::types::v1::LayerInfo> LayerFile::metaInfo() noexcept
@@ -123,17 +95,6 @@ utils::error::Result<quint32> LayerFile::binaryDataOffset() noexcept
 
     const auto &number = magicNumber();
     return number.size() + *size + sizeof(quint32);
-}
-
-utils::error::Result<void> LayerFile::saveTo(const QString &destination) noexcept
-{
-    LINGLONG_TRACE(fmt::format("save layer file to {}", destination.toStdString()));
-
-    if (!this->copy(destination)) {
-        return LINGLONG_ERR(this->errorString().toStdString());
-    }
-
-    return LINGLONG_OK;
 }
 
 } // namespace linglong::package

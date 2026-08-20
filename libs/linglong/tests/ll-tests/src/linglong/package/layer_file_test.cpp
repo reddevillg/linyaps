@@ -18,8 +18,6 @@
 #include <filesystem>
 #include <fstream>
 
-#include <fcntl.h>
-
 using namespace linglong::package;
 
 namespace {
@@ -99,21 +97,6 @@ TEST_F(LayerFileTest, NewFromValidPathAndReadMetaInfo)
     EXPECT_EQ(info->info.at("id").get<std::string>(), "com.example.App");
 }
 
-TEST_F(LayerFileTest, NewFromFileDescriptor)
-{
-    auto layerPath = tempDir.path() / "fd.layer";
-    writeLayerArchive(layerPath, QByteArray(VALID_META_JSON));
-
-    const int fd = ::open(layerPath.c_str(), O_RDONLY);
-    ASSERT_GE(fd, 0);
-
-    auto layer = LayerFile::New(fd);
-    ASSERT_TRUE(layer.has_value()) << layer.error().message();
-
-    auto info = (*layer)->metaInfo();
-    ASSERT_TRUE(info.has_value());
-}
-
 TEST_F(LayerFileTest, NewRejectsInvalidMagicNumber)
 {
     auto layerPath = tempDir.path() / "invalid_magic.layer";
@@ -180,19 +163,4 @@ TEST_F(LayerFileTest, MetaInfoLengthFailsOnTruncatedHeader)
 
     auto info = (*layer)->metaInfo();
     ASSERT_FALSE(info.has_value());
-}
-
-// LayerFile instances are always opened from a raw file descriptor, so the
-// underlying QFile has no file name and saveTo() reports an error.
-TEST_F(LayerFileTest, SaveToFailsForDescriptorBackedFile)
-{
-    auto layerPath = tempDir.path() / "source.layer";
-    writeLayerArchive(layerPath, QByteArray(VALID_META_JSON));
-
-    auto layer = LayerFile::New(QString::fromStdString(layerPath.string()));
-    ASSERT_TRUE(layer.has_value());
-
-    auto dest = tempDir.path() / "copied.layer";
-    auto result = (*layer)->saveTo(QString::fromStdString(dest.string()));
-    ASSERT_FALSE(result.has_value());
 }

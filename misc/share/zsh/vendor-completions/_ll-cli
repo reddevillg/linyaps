@@ -68,7 +68,7 @@ _ll_cli() {
                 install)
                     _arguments -S -s $global_opts \
                         '--module' '--repo' '--force' '-y' '--no-auto-prune' \
-                        '*:file:_files -g "*.uab *.layer"'
+                        '*:file:_files -g "*.uab"'
                     ;;
                 uninstall)
                     _arguments -S -s $global_opts '--module' '--force' '--no-auto-prune' '1: :__ll_cli_get_installed_apps'

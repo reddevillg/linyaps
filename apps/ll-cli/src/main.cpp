@@ -267,8 +267,6 @@ void addInstallCommand(CLI::App &commandParser,
 Example:
 # install application by appid
 ll-cli install org.deepin.demo
-# install application by linyaps layer
-ll-cli install ./demo_0.0.0.1_x86_64_binary.layer
 # install application by linyaps uab
 ll-cli install ./demo_x86_64_0.0.0.1_main.uab
 # install specified module of the appid
@@ -281,7 +279,7 @@ ll-cli install stable:org.deepin.demo/0.0.0.1/x86_64
     cliInstall
       ->add_option("APP",
                    installOptions.appid,
-                   _("Specify the application ID, and it can also be a .uab or .layer file"))
+                   _("Specify the application ID, and it can also be a .uab file"))
       ->required()
       ->check(validatorString);
     cliInstall->add_option("--module", installOptions.module, _("Install a specify module"))

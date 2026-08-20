@@ -51,7 +51,7 @@ complete -c ll-cli -n "__fish_seen_subcommand_from enter kill" -a "(__fish_ll_cl
 
 # install / uninstall / upgrade
 complete -c ll-cli -n "__fish_seen_subcommand_from install" -l module -l repo -l force -s y -l no-auto-prune
-complete -c ll-cli -n "__fish_seen_subcommand_from install" -k -a "(__fish_complete_suffix .layer .uab)"
+complete -c ll-cli -n "__fish_seen_subcommand_from install" -k -a "(__fish_complete_suffix .uab)"
 complete -c ll-cli -n "__fish_seen_subcommand_from uninstall" -l module -l force -l no-auto-prune
 complete -c ll-cli -n "__fish_seen_subcommand_from uninstall upgrade" -a "(__fish_ll_cli_get_installed_apps)"
 complete -c ll-cli -n "__fish_seen_subcommand_from upgrade" -l deps-only -l no-auto-prune

@@ -19,8 +19,6 @@
 #include "linglong/common/serialize/json.h"
 #include "linglong/common/strings.h"
 #include "linglong/extension/extension.h"
-#include "linglong/package/layer_file.h"
-#include "linglong/package/layer_packager.h"
 #include "linglong/package/reference.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/package_manager/package_update.h"
@@ -40,7 +38,6 @@
 #include "linglong/utils/log/log.h"
 #include "linglong/utils/namespace.h"
 #include "linglong/utils/serialize/json.h"
-#include "linglong/utils/serialize/packageinfo_handler.h"
 #include "linglong/utils/transaction.h"
 #include "ocppi/runtime/RunOption.hpp"
 
@@ -630,225 +627,6 @@ PackageManager::setConfigurationImpl(const QVariantMap &parameters) noexcept
     return LINGLONG_OK;
 }
 
-QVariantMap PackageManager::installFromLayer(const QDBusUnixFileDescriptor &fd,
-                                             const api::types::v1::CommonOptions &options,
-                                             const CallerContext &ctx) noexcept
-{
-    auto layerFileRet = package::LayerFile::New(fd.fileDescriptor());
-    if (!layerFileRet) {
-        return toDBusReply(layerFileRet);
-    }
-    Q_ASSERT(*layerFileRet != nullptr);
-
-    const auto &layerFile = *layerFileRet;
-    auto metaInfoRet = layerFile->metaInfo();
-    if (!metaInfoRet) {
-        return toDBusReply(metaInfoRet);
-    }
-
-    const auto &metaInfo = *metaInfoRet;
-    auto packageInfoRet = utils::serialize::parsePackageInfo(metaInfo.info);
-    if (!packageInfoRet) {
-        return toDBusReply(packageInfoRet);
-    }
-
-    const auto &packageInfo = *packageInfoRet;
-
-    auto architectureRet = package::Architecture::parse(packageInfo.arch[0]);
-    if (!architectureRet) {
-        return toDBusReply(architectureRet);
-    }
-
-    if (*architectureRet != package::Architecture::currentCPUArchitecture()) {
-        return toDBusReply(utils::error::ErrorCode::Failed,
-                           "app arch:" + architectureRet->toString()
-                             + " not match host architecture");
-    }
-
-    auto versionRet = package::Version::parse(packageInfo.version);
-    if (!versionRet) {
-        return toDBusReply(versionRet);
-    }
-
-    auto packageRefRet = package::Reference::fromPackageInfo(packageInfo);
-    if (!packageRefRet) {
-        return toDBusReply(packageRefRet);
-    }
-    const auto &packageRef = *packageRefRet;
-    api::types::v1::PackageManager1RequestInteractionAdditionalMessage additionalMessage;
-    api::types::v1::InteractionMessageType msgType =
-      api::types::v1::InteractionMessageType::Install;
-
-    additionalMessage.remoteRef = packageRef.toString();
-    // TODO: when install extra module, we should check the same version of main(binary/runtime)
-    // module has been installed or not
-
-    // Note: same as InstallRef, we should fuzzy the id instead of version
-    auto fuzzyRef = package::FuzzyReference::parse(packageRef.id);
-    if (!fuzzyRef) {
-        return toDBusReply(fuzzyRef);
-    }
-
-    auto localRef = this->repo->clearReferenceLocal(*fuzzyRef);
-    if (localRef) {
-        auto layerDir = this->repo->getLayerDir(*localRef, packageInfo.packageInfoV2Module);
-        if (layerDir && layerDir->valid()) {
-            additionalMessage.localRef = localRef->toString();
-        }
-    }
-
-    if (!additionalMessage.localRef.empty()) {
-        if (packageRef.version == localRef->version) {
-            return toDBusReply(utils::error::ErrorCode::Failed,
-                               localRef->toString() + " is already installed");
-        }
-
-        if (packageRef.version > localRef->version) {
-            msgType = api::types::v1::InteractionMessageType::Upgrade;
-        } else if (!options.force) {
-            auto layerName = fmt::format("{}_{}_{}_{}.layer",
-                                         packageRef.id,
-                                         packageRef.version.toString(),
-                                         architectureRet->toString(),
-                                         packageInfo.packageInfoV2Module.c_str());
-            auto err = fmt::format("The latest version has been installed. If you want to "
-                                   "replace it, try using 'll-cli install {} --force'",
-                                   layerName);
-            return toDBusReply(utils::error::ErrorCode::Failed, err);
-        }
-    }
-
-    auto installer =
-      [this,
-       fdDup = fd, // keep file descriptor don't close by the destructor of QDBusUnixFileDescriptor
-       packageRef,
-       layerFile = *layerFileRet,
-       module = packageInfo.packageInfoV2Module,
-       options,
-       msgType,
-       additionalMessage,
-       localRef = localRef ? std::make_optional(*localRef) : std::nullopt](Task &task) {
-          PackageTask &taskRef = dynamic_cast<PackageTask &>(task);
-          if (msgType == api::types::v1::InteractionMessageType::Upgrade
-              && !options.skipInteraction) {
-              if (!taskRef.requestInteraction(msgType, additionalMessage)) {
-                  taskRef.Cancel();
-                  return;
-              }
-          }
-          if (taskRef.isTaskDone()) {
-              return;
-          }
-
-          taskRef.updateState(linglong::api::types::v1::State::Processing, "installing layer");
-
-          taskRef.updateProgress(10);
-          package::LayerPackager layerPackager;
-          auto layerDir = layerPackager.unpack(*layerFile);
-          if (!layerDir) {
-              taskRef.reportError(std::move(layerDir).error());
-              return;
-          }
-
-          auto info = (*layerDir).info();
-          if (!info) {
-              taskRef.reportError(std::move(info).error());
-              return;
-          }
-
-          taskRef.updateProgress(30);
-          if (info->kind == "app" && (module == "binary" || module == "runtime")) {
-              auto res = installAppDepends(taskRef, *info);
-              if (!res) {
-                  taskRef.reportError(std::move(res).error());
-                  return;
-              }
-          }
-
-          taskRef.updateProgress(60);
-          auto result = this->repo->importLayerDir(*layerDir);
-          if (!result) {
-              taskRef.reportError(std::move(result).error());
-              return;
-          }
-          this->repo->exportLayerSignData(*result);
-
-          auto merged = this->repo->mergeModules();
-          if (!merged) {
-              LogE("failed to merge modules for {}: {}", packageRef.toString(), merged.error());
-          }
-
-          bool appReplaced = false;
-          if (info->kind == "app") {
-              auto newRef = package::Reference::fromPackageInfo(*info);
-              if (!newRef) {
-                  taskRef.reportError(std::move(newRef).error());
-                  return;
-              }
-
-              const auto mainModule = module == "binary" || module == "runtime";
-              if (!mainModule) {
-                  auto res = applyApp(*newRef, module);
-                  if (!res) {
-                      taskRef.reportError(std::move(res).error());
-                      return;
-                  }
-              } else if (!localRef) {
-                  auto res = applyApp(*newRef);
-                  if (!res) {
-                      taskRef.reportError(std::move(res).error());
-                      return;
-                  }
-              } else {
-                  auto modules = this->repo->getModuleList(*localRef);
-                  if (std::find(modules.cbegin(), modules.cend(), module) != modules.cend()) {
-                      auto ret = switchAppVersion(*localRef, *newRef, true);
-                      if (!ret) {
-                          LogE("failed to remove old reference {} after install {}: {}",
-                               localRef->toString(),
-                               packageRef.toString(),
-                               ret.error().message());
-                      } else {
-                          appReplaced = true;
-                      }
-                  }
-              }
-          }
-
-          auto hooks = executePostInstallHooks(packageRef);
-          if (!hooks) {
-              LogW("failed to execute post-install hooks for {}: {}",
-                   packageRef.toString(),
-                   hooks.error());
-          }
-
-          if (appReplaced) {
-              auto pruneRet =
-                options.noAutoPrune.value_or(false) ? this->repo->prune() : pruneUnused();
-              if (!pruneRet) {
-                  LogE("failed to prune after installing {}: {}",
-                       packageRef.toString(),
-                       pruneRet.error());
-              }
-          }
-
-          taskRef.updateState(linglong::api::types::v1::State::Succeed,
-                              "install layer successfully");
-      };
-
-    auto taskRet = tasks.addPackageTask(std::move(installer), ctx);
-    if (!taskRet) {
-        return toDBusReply(taskRet);
-    }
-
-    auto &taskRef = taskRet->get();
-    taskRef.updateState(linglong::api::types::v1::State::Pending, "waiting to install from layer");
-    return common::serialize::toQVariantMap(api::types::v1::PackageManager1PackageTaskResult{
-      .taskObjectPath = taskRef.taskObjectPath(),
-      .code = 0,
-      .message = "layer file is now installing" });
-}
-
 QVariantMap PackageManager::installFromUAB(const QDBusUnixFileDescriptor &fd,
                                            const api::types::v1::CommonOptions &options,
                                            const CallerContext &ctx) noexcept
@@ -909,10 +687,6 @@ QVariantMap PackageManager::installFromFileImpl(const QDBusUnixFileDescriptor &f
     auto opts = common::serialize::fromQVariantMap<api::types::v1::CommonOptions>(options);
     if (!opts) {
         return toDBusReply(opts);
-    }
-
-    if (fileType == "layer") {
-        return installFromLayer(fd, *opts, ctx);
     }
 
     if (fileType == "uab") {

@@ -113,7 +113,7 @@ _ll_cli_completion() {
         opts="--module --repo --force -y --no-auto-prune"
 
         if [[ "$cur" != -* ]]; then
-            _filedir '@(layer|uab)'
+            _filedir 'uab'
 
             if [[ ${#COMPREPLY[@]} -gt 0 ]]; then
                 local filtered_opts=$(__filter_exist_options "$opts $global_opts")

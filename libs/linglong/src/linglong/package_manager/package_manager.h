@@ -118,10 +118,6 @@ public
                                                   const std::string &module) noexcept;
 
 private:
-    QVariantMap installFromLayer(const QDBusUnixFileDescriptor &fd,
-                                 const api::types::v1::CommonOptions &options,
-                                 const CallerContext &ctx) noexcept;
-
     QVariantMap installFromUAB(const QDBusUnixFileDescriptor &fd,
                                const api::types::v1::CommonOptions &options,
                                const CallerContext &ctx) noexcept;

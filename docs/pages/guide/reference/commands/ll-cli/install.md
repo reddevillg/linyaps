@@ -13,7 +13,7 @@ ll\-cli\-install - 安装应用程序或运行时
 
 ## DESCRIPTION
 
-`ll-cli install` 命令用来安装如意玲珑应用。该命令支持通过应用名、.layer 文件或 .uab 文件安装应用程序或运行时。
+`ll-cli install` 命令用来安装如意玲珑应用。该命令支持通过应用名或 .uab 文件安装应用程序或运行时。
 
 ## OPTIONS
 
@@ -41,7 +41,7 @@ ll\-cli\-install - 安装应用程序或运行时
 ## POSITIONAL ARGUMENTS
 
 **APP** _TEXT_ _REQUIRED_
-: 指定应用名，也可以是 .uab 或 .layer 文件
+: 指定应用名，也可以是 .uab 文件
 
 ## EXAMPLES
 
@@ -49,12 +49,6 @@ ll\-cli\-install - 安装应用程序或运行时
 
 ```bash
 ll-cli install org.deepin.demo
-```
-
-通过如意玲珑.layer文件安装应用程序：
-
-```bash
-ll-cli install demo_0.0.0.1_x86_64_binary.layer
 ```
 
 通过如意玲珑.uab文件安装应用程序：

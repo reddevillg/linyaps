@@ -2299,20 +2299,24 @@ int Cli::install(const InstallOptions &options)
     const auto pathExists = std::filesystem::exists(localPath, ec);
     if (pathExists) {
         if (!std::filesystem::is_regular_file(localPath, ec)) {
-            this->printer.printErr(
-              LINGLONG_ERRV(fmt::format(_("{} is not a regular file; expected a .layer or .uab "
-                                          "file."),
-                                        options.appid),
-                            utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
+            this->printer.printErr(LINGLONG_ERRV(
+              fmt::format(_("{} is not a regular file; expected a .uab file."), options.appid),
+              utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
             return -1;
         }
 
         const auto extension = localPath.extension();
-        const auto isSupportedPackageFile = extension == ".layer" || extension == ".uab";
+        if (extension == ".layer") {
+            this->printer.printErr(LINGLONG_ERRV(
+              _("Installing .layer files is no longer supported; use a .uab file instead."),
+              utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
+            return -1;
+        }
+
+        const auto isSupportedPackageFile = extension == ".uab";
         if (!isSupportedPackageFile) {
             this->printer.printErr(LINGLONG_ERRV(
-              fmt::format(_("Unsupported file format {}; expected a .layer or .uab file."),
-                          options.appid),
+              fmt::format(_("Unsupported file format {}; expected a .uab file."), options.appid),
               utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
             return -1;
         }
