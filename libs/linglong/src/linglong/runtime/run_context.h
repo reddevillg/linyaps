@@ -21,6 +21,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <list>
 
 namespace linglong::cli {
 struct RunOptions;
@@ -36,6 +37,7 @@ struct ResolveOptions
 {
     bool depsExcludeDev{ false };
     bool resolveRuntimeEnvironment{ true };
+    bool allowTemporaryMerge{ false };
     std::optional<std::vector<std::string>> appModules;
     std::optional<std::string> baseRef;
     std::optional<std::vector<api::types::v1::CdiDeviceEntry>> cdiDevices;
@@ -45,6 +47,8 @@ struct ResolveOptions
     std::optional<std::map<std::string, std::vector<api::types::v1::ExtensionDefine>>>
       externalExtensionDefs;
     std::optional<std::vector<api::types::v1::Mount>> mounts;
+    std::optional<std::vector<std::string>> baseModules;
+    std::optional<std::vector<std::string>> runtimeModules;
 
     auto applyRuntimeConfig(const api::types::v1::RuntimeConfigure &runtimeConfig)
       -> utils::error::Result<void>;
@@ -86,22 +90,22 @@ public:
 
     [[nodiscard]] const std::string &getTargetID() const noexcept { return targetId; }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getBaseLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getBaseLayer() const noexcept
     {
         return baseLayer;
     }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getRuntimeLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getRuntimeLayer() const noexcept
     {
         return runtimeLayer;
     }
 
-    [[nodiscard]] const std::optional<RuntimeLayer> &getAppLayer() const noexcept
+    [[nodiscard]] const std::optional<ResolvedLayer> &getAppLayer() const noexcept
     {
         return appLayer;
     }
 
-    [[nodiscard]] const std::list<RuntimeLayer> &getExtensionLayers() const noexcept
+    [[nodiscard]] const std::list<ResolvedLayer> &getExtensionLayers() const noexcept
     {
         return extensionLayers;
     }
@@ -109,10 +113,10 @@ public:
     [[nodiscard]] utils::error::Result<std::filesystem::path> getBaseLayerPath() const;
     [[nodiscard]] utils::error::Result<std::filesystem::path> getRuntimeLayerPath() const;
 
-    [[nodiscard]] utils::error::Result<std::reference_wrapper<RuntimeLayer>> getTargetLayer();
+    [[nodiscard]] utils::error::Result<std::reference_wrapper<ResolvedLayer>> getTargetLayer();
 
     [[nodiscard]] utils::error::Result<api::types::v1::RepositoryCacheLayersItem>
-    getCachedTargetItem();
+    getTargetPrimaryItem();
 
     [[nodiscard]] bool hasRuntime() const noexcept { return !!runtimeLayer; }
 
@@ -121,17 +125,19 @@ protected:
       -> utils::error::Result<utils::OverlayMode>;
 
 private:
-    utils::error::Result<void>
-    resolveLayer(bool depsExcludeDev,
-                 const std::vector<std::string> &appModules,
-                 const std::optional<std::vector<std::string>> &baseModules = std::nullopt,
-                 const std::optional<std::vector<std::string>> &runtimeModules = std::nullopt);
+    utils::error::Result<void> resolveLayers(UnresolvedLayer base,
+                                             std::optional<UnresolvedLayer> runtime,
+                                             std::optional<UnresolvedLayer> app,
+                                             std::list<UnresolvedLayer> extensions,
+                                             const ResolveOptions &options = {});
     utils::error::Result<void> resolveLayerExtensions(
-      RuntimeLayer &layer,
-      const std::vector<api::types::v1::ExtensionDefine> &externalExtensionDefs);
+      const UnresolvedLayer &layer,
+      const std::vector<api::types::v1::ExtensionDefine> &externalExtensionDefs,
+      std::list<UnresolvedLayer> &extensions);
     utils::error::Result<void>
-    resolveExtension(RuntimeLayer &targetLayer,
+    resolveExtension(const UnresolvedLayer &targetLayer,
                      const std::vector<api::types::v1::ExtensionDefine> &extDefs,
+                     std::list<UnresolvedLayer> &extensions,
                      std::optional<std::string> channel = std::nullopt,
                      bool skipOnNotFound = false);
     utils::error::Result<void> fillExtraAppMounts(generator::ContainerCfgBuilder &builder,
@@ -150,10 +156,10 @@ private:
     void resolveHostDynamic();
 
     repo::OSTreeRepo &repo;
-    std::optional<RuntimeLayer> baseLayer;
-    std::optional<RuntimeLayer> runtimeLayer;
-    std::optional<RuntimeLayer> appLayer;
-    std::list<RuntimeLayer> extensionLayers;
+    std::optional<ResolvedLayer> baseLayer;
+    std::optional<ResolvedLayer> runtimeLayer;
+    std::optional<ResolvedLayer> appLayer;
+    std::list<ResolvedLayer> extensionLayers;
 
     std::string targetId;
     std::optional<std::filesystem::path> appOutput;

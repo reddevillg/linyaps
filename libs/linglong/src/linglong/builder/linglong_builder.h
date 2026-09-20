@@ -74,16 +74,21 @@ utils::error::Result<void> mergeOutput(const std::vector<std::filesystem::path> 
 utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &refRepo,
                                            repo::OSTreeRepo &repo,
                                            const std::string &module) noexcept;
-using DependencyReference =
-  std::pair<std::optional<package::ReferenceWithRepo>, std::optional<package::Reference>>;
-utils::error::Result<DependencyReference>
-clearDependency(const std::string &fuzzyRefStr,
-                repo::OSTreeRepo &repo,
-                bool useRemote,
-                std::optional<std::string> module = std::nullopt) noexcept;
+
+struct DependencyReference
+{
+    std::optional<package::ReferenceWithRepo> remote;
+    std::optional<package::Reference> local;
+    // All module sources for the selected Reference in one matched priority group.
+    // Disengaged means no remote group has been selected yet.
+    std::optional<repo::ModuleSources> sources;
+};
+
+utils::error::Result<DependencyReference> clearDependency(const std::string &fuzzyRefStr,
+                                                          repo::OSTreeRepo &repo,
+                                                          bool useRemote) noexcept;
 utils::error::Result<package::Reference> pullDependency(const std::string &fuzzyRefStr,
-                                                        repo::OSTreeRepo &repo,
-                                                        const std::string &module) noexcept;
+                                                        repo::OSTreeRepo &repo) noexcept;
 auto prepareBuildOverlays(const BuilderDirectoryLayout &directories,
                           const std::string &dependencyState,
                           bool hasRuntime) -> utils::error::Result<bool>;
@@ -156,7 +161,7 @@ private:
       -> utils::error::Result<package::Reference>;
     auto ensureDependencyModule(const package::Reference &reference,
                                 const std::string &module,
-                                std::optional<package::ReferenceWithRepo> &remote) noexcept
+                                std::optional<repo::ModuleSources> &sources) noexcept
       -> utils::error::Result<void>;
     auto recordProjectDependency(const DependencyFetchRequest &request,
                                  const package::Reference &reference) noexcept

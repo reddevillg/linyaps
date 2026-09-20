@@ -101,9 +101,9 @@ auto createRepoForDaemon(bool migrateRepo)
         }
     }
 
-    auto repo = linglong::repo::OSTreeRepo::create(repoRoot, *config);
+    auto repo = linglong::repo::OSTreeRepo::loadOrCreate(repoRoot, *config);
     if (!repo) {
-        return LINGLONG_ERR("failed to create repo", std::move(repo));
+        return LINGLONG_ERR("failed to load or create repo", std::move(repo));
     }
 
     auto repoInstance = std::move(repo).value();

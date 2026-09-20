@@ -779,7 +779,7 @@ $defs:
         type: integer
   InteractionMessageType:
     description: To identify what message to print during interaction.
-    enum: ['Unknown', 'Install', 'Uninstall', 'Upgrade', 'Downgrade']
+    enum: ['Unknown', 'Install', 'Uninstall', 'Upgrade', 'Downgrade', 'Overwrite']
   PackageManager1RequestInteractionAdditionalMessage:
     type: object
     description: fill ref string to additional message in requestInteraction
@@ -965,6 +965,10 @@ $defs:
         required:
           - defaultRepo
           - repos
+  RepositoryLayerState:
+    title: RepositoryLayerState
+    type: string
+    enum: [checking-out, merging, ready, removing]
   RepositoryCache:
     title: RepositoryCache
     type: object
@@ -998,12 +1002,17 @@ $defs:
             - info
           # TODO: maybe we should add the map of module which depends by this item in the future
           properties:
+            active:
+              type: boolean
+              description: this primary layer is the currently published application view
             repo:
               type: string
               description: which repo is this app belongs to
             deleted:
-              description: deleted mark
+              description: exclude from resolution and schedule removal
               type: boolean
+            state:
+              $ref: '#/$defs/RepositoryLayerState'
             commit:
               type: string
               description: ostree commit hash
@@ -1020,9 +1029,15 @@ $defs:
             - modules
             - commits
           properties:
+            active:
+              type: boolean
+              description: this merge generation is the currently published application view
+            deleted:
+              type: boolean
+              description: obsolete merge generation awaiting removal after its reference is unused
             id:
               type: string
-              description: binary module ostree commit hash
+              description: hash of the ordered commits forming this merge generation
             name:
               type: string
               description: human readable name
@@ -1217,6 +1232,13 @@ $defs:
         type: string
       app:
         type: string
+      modules:
+        description: Exact module commits selected for each full reference
+        type: object
+        additionalProperties:
+          type: object
+          additionalProperties:
+            type: string
       extensions:
         type: object
         additionalProperties:

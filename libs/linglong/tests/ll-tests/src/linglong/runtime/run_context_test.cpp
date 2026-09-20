@@ -35,7 +35,7 @@ using ::testing::Return;
 
 namespace {
 
-using RuntimeLayer = linglong::runtime::RuntimeLayer;
+using UnresolvedLayer = linglong::runtime::UnresolvedLayer;
 using ResolveOptions = linglong::runtime::ResolveOptions;
 
 auto makeTempLayerDir(const std::filesystem::path &parent, std::string_view prefix)
@@ -90,18 +90,116 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(
-            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo(path)
+        , root(path)
     {
     }
 
+    repo::LayerView makeDefaultView(const package::Reference &ref, repo::LayerItem primary)
+    {
+        primary.info.id = ref.id;
+        primary.info.channel = ref.channel;
+        primary.info.version = ref.version.toString();
+        primary.info.arch = { ref.arch.toString() };
+        if (primary.info.packageInfoV2Module.empty()) {
+            primary.info.packageInfoV2Module = "binary";
+        }
+        if (primary.commit.empty()) {
+            primary.commit = QCryptographicHash::hash(
+                               QByteArray::fromStdString(nlohmann::json(primary.info).dump()),
+                               QCryptographicHash::Sha256)
+                               .toHex()
+                               .toStdString();
+        }
+        primaries.insert_or_assign(ref.toString(), primary);
+        return moduleView(ref, { primary.info.packageInfoV2Module });
+    }
+
+    repo::LayerView moduleView(const package::Reference &ref,
+                               const std::vector<std::string> &modules)
+    {
+        repo::LayerView result;
+        for (const auto &module : modules) {
+            auto item = primaries.at(ref.toString());
+            if (module != "binary" && module != "runtime") {
+                item.info.packageInfoV2Module = module;
+                item.commit = QCryptographicHash::hash(
+                                QByteArray::fromStdString(nlohmann::json(item.info).dump()),
+                                QCryptographicHash::Sha256)
+                                .toHex()
+                                .toStdString();
+            }
+            const auto directory = root / "layers" / item.commit;
+            std::filesystem::create_directories(directory);
+            std::ofstream(directory / "info.json") << nlohmann::json(item.info).dump();
+            result.push_back(std::move(item));
+        }
+        return result;
+    }
+
+    auto mergedDirectory(package::LayerDir directory)
+    {
+        return
+          [this, directory](const package::Reference &ref,
+                            std::vector<std::string> *modules,
+                            repo::LayerView *items) -> utils::error::Result<package::LayerDir> {
+              const auto selected = modules && !modules->empty()
+                ? *modules
+                : std::vector<std::string>{ primaries.at(ref.toString()).info.packageInfoV2Module };
+              auto view = moduleView(ref, selected);
+              if (modules) {
+                  modules->clear();
+                  for (const auto &item : view) {
+                      modules->push_back(item.info.packageInfoV2Module);
+                  }
+              }
+              if (items) {
+                  *items = std::move(view);
+              }
+              std::filesystem::create_directories(directory.path());
+              return directory;
+          };
+    }
+
+    auto temporaryDirectory(const std::filesystem::path &parent, std::string prefix)
+    {
+        return
+          [parent, prefix](const package::Reference &, const std::map<std::string, std::string> &) {
+              return makeTempLayerDir(parent, prefix);
+          };
+    }
+
+    void recordLayers(const repo::LayerView &layers)
+    {
+        repo::RepoCache recorded(root / "states.json");
+        const api::types::v1::RepoConfigV2 config{ .defaultRepo = "stable",
+                                                   .repos = { api::types::v1::Repo{
+                                                     .name = "stable",
+                                                     .priority = 0,
+                                                     .url = "https://example.com/repo" } },
+                                                   .version = 2 };
+        auto initialized = recorded.initialize(config, layers);
+        ASSERT_TRUE(initialized) << initialized.error().message();
+        for (const auto &layer : layers) {
+            std::filesystem::create_directories(root / "layers" / layer.commit);
+        }
+        ASSERT_TRUE(recorded.commit());
+        ASSERT_TRUE(loadCache());
+    }
+
+    MOCK_METHOD(repo::LayerView,
+                getUsableView,
+                (const package::Reference &ref),
+                (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<api::types::v1::RepositoryCacheLayersItem>,
                 getLayerItem,
                 (const package::Reference &ref, std::string module),
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::LayerDir>,
                 getMergedModuleDir,
-                (const package::Reference &ref, bool fallbackLayerDir),
+                (const package::Reference &ref,
+                 std::vector<std::string> *selectedModules,
+                 repo::LayerView *selectedLayers),
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::LayerDir>,
                 getLayerDir,
@@ -109,7 +207,17 @@ public:
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::TempLayerDir>,
                 createTempMergedModuleDir,
-                (const package::Reference &ref, const std::vector<std::string> &modules),
+                (const package::Reference &ref,
+                 const std::vector<std::string> &modules,
+                 repo::LayerView *selectedLayers),
+                (override, const, noexcept));
+    MOCK_METHOD(utils::error::Result<package::LayerDir>,
+                getMergedModuleDirForView,
+                (const package::Reference &, (const std::map<std::string, std::string> &)),
+                (override, const, noexcept));
+    MOCK_METHOD(utils::error::Result<package::TempLayerDir>,
+                createTempMergedModuleDirForView,
+                (const package::Reference &, (const std::map<std::string, std::string> &)),
                 (override, const, noexcept));
     MOCK_METHOD(std::vector<std::string>,
                 getModuleList,
@@ -119,6 +227,10 @@ public:
                 clearReferenceLocal,
                 (const package::FuzzyReference &fuzzy, bool semanticMatching),
                 (override, const, noexcept));
+
+private:
+    std::filesystem::path root;
+    std::map<std::string, repo::LayerItem> primaries;
 };
 
 class RunContextTest : public ::testing::Test
@@ -128,6 +240,18 @@ protected:
     {
         tempDir = std::make_unique<TempDir>();
         repo = std::make_unique<MockRepo>(tempDir->path());
+        EXPECT_CALL(*repo, getMergedModuleDirForView(testing::_, testing::_))
+          .Times(testing::AnyNumber())
+          .WillRepeatedly(
+            [this](const package::Reference &ref, const std::map<std::string, std::string> &modules)
+              -> utils::error::Result<package::LayerDir> {
+                LINGLONG_TRACE("find test module view");
+
+                if (std::filesystem::exists(tempDir->path() / "states.json")) {
+                    return repo->OSTreeRepo::getMergedModuleDirForView(ref, modules);
+                }
+                return LINGLONG_ERR("no matching merged view");
+            });
     }
 
     void TearDown() override
@@ -147,7 +271,7 @@ TEST(RunContextBuildModules, UsesExactBaseAndRuntimeModulesIncludingLegacyMainMo
         TempDir temporary;
         const auto repoRoot = temporary.path() / "repo";
         std::filesystem::create_directories(repoRoot);
-        auto repo = repo::OSTreeRepo::create(
+        auto repo = repo::OSTreeRepo::loadOrCreate(
           repoRoot,
           api::types::v1::RepoConfigV2{
             .defaultRepo = "stable",
@@ -171,7 +295,6 @@ TEST(RunContextBuildModules, UsesExactBaseAndRuntimeModulesIncludingLegacyMainMo
             auto imported = (*repo)->importLayerDir(package::LayerDir(directory));
             ASSERT_TRUE(imported) << imported.error().message();
         }
-        ASSERT_TRUE((*repo)->mergeModules());
 
         api::types::v1::BuilderProject project;
         project.version = "1";
@@ -245,7 +368,7 @@ TEST(RunContextBuildModules, BaseUsesLockedArchitectureOrBuildHost)
         TempDir temporary;
         const auto root = temporary.path() / "repo";
         std::filesystem::create_directories(root);
-        auto repository = repo::OSTreeRepo::create(
+        auto repository = repo::OSTreeRepo::loadOrCreate(
           root,
           api::types::v1::RepoConfigV2{
             .defaultRepo = "stable",
@@ -270,7 +393,6 @@ TEST(RunContextBuildModules, BaseUsesLockedArchitectureOrBuildHost)
             std::ofstream(directory / "files" / id) << id;
             ASSERT_TRUE((*repository)->importLayerDir(package::LayerDir(directory)));
         }
-        ASSERT_TRUE((*repository)->mergeModules());
         api::types::v1::BuilderProject project;
         project.version = "1";
         project.package.id = "org.test.App";
@@ -308,20 +430,35 @@ TEST_F(RunContextTest, layerExist)
     auto ref = package::Reference::parse("stable:org.example.test/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
-    // Mock successful layer item retrieval
+    // Mock the default view
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.test";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "app";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
 
     // Create runtime layer
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
+}
+
+TEST_F(RunContextTest, DefaultViewMustContainPrimary)
+{
+    const auto ref = package::Reference::parse("stable:org.example.test/1.0.0/x86_64").value();
+    repo::LayerItem extra;
+    extra.state = repo::LayerState::Ready;
+    extra.info.packageInfoV2Module = "develop";
+    EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo::LayerView{ extra }));
+    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).Times(0);
+
+    EXPECT_FALSE(UnresolvedLayer::create(ref, *repo));
 }
 
 TEST_F(RunContextTest, layerNotExist)
@@ -332,15 +469,14 @@ TEST_F(RunContextTest, layerNotExist)
     auto ref = package::Reference::parse("stable:org.example.nonexistent/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
-    // Mock failed layer item retrieval (layer doesn't exist)
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_))
-      .WillOnce(Return(LINGLONG_ERR("Layer not found")));
+    EXPECT_CALL(*repo, getUsableView(*ref)).WillOnce(Return(repo::LayerView{}));
+    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).Times(0);
 
     // Attempt to create runtime layer
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     EXPECT_FALSE(layer.has_value()) << "Expected layer creation to fail for non-existent layer";
-    EXPECT_TRUE(layer.error().message().find("failed to create runtime layer")
+    EXPECT_TRUE(layer.error().message().find("failed to create unresolved layer")
                 != std::string::npos);
 }
 
@@ -350,34 +486,35 @@ TEST_F(RunContextTest, resolveBinaryModule)
     auto ref = package::Reference::parse("stable:org.example.binary/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
-    // Mock successful layer item retrieval
+    // Mock the default view
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.binary";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "app";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "develop" }));
-
-    // Mock successful layer directory retrieval for binary module
-    package::LayerDir mockLayerDir(tempDir->path() / "binary");
-    EXPECT_CALL(*repo, getLayerDir(testing::_, "binary")).WillOnce(Return(mockLayerDir));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "develop" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
 
     // Create runtime layer
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
     // Test resolving binary module
-    auto result = layer->resolveLayer(std::vector<std::string>{ "binary" });
+    auto result = layer->resolve(*repo, std::vector<std::string>{ "binary" });
     ASSERT_TRUE(result.has_value())
       << "Failed to resolve binary module: " << result.error().message();
 
     // Verify layer directory is set
-    EXPECT_TRUE(layer->getLayerDir().has_value());
+    EXPECT_TRUE(std::filesystem::exists(result->getLayerDir().path()));
 }
 
 TEST_F(RunContextTest, resolveMultiModules)
@@ -386,39 +523,71 @@ TEST_F(RunContextTest, resolveMultiModules)
     auto ref = package::Reference::parse("stable:org.example.multi/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
-    // Mock successful layer item retrieval
+    // Mock the default view
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.multi";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "app";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "debug", "develop" }));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(testing::DoAll(
+        testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "debug", "develop" }),
+        repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
 
     // Mock successful merged module directory retrieval for multiple modules
     const auto temporaryParent = tempDir->path();
-    EXPECT_CALL(
-      *repo,
-      createTempMergedModuleDir(testing::_, std::vector<std::string>{ "binary", "debug" }))
-      .WillOnce([temporaryParent](const auto &, const auto &) {
-          return makeTempLayerDir(temporaryParent, "merged-");
-      });
+    EXPECT_CALL(*repo, createTempMergedModuleDirForView(testing::_, testing::_))
+      .WillOnce(repo->temporaryDirectory(temporaryParent, "merged-"));
 
     // Create runtime layer
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
     // Test resolving multiple modules
-    auto result = layer->resolveLayer(std::vector<std::string>{ "binary", "debug" });
+    auto result =
+      layer->resolve(*repo, std::vector<std::string>{ "binary", "debug" }, std::nullopt, true);
     ASSERT_TRUE(result.has_value())
       << "Failed to resolve multiple modules: " << result.error().message();
 
     // Verify layer directory is set
-    EXPECT_TRUE(layer->getLayerDir().has_value());
+    EXPECT_TRUE(std::filesystem::exists(result->getLayerDir().path()));
+}
+
+TEST_F(RunContextTest, ExplicitReadyModulesDoNotReuseAnOlderActiveView)
+{
+    for (const auto &kind : { "app", "base" }) {
+        const auto ref = package::Reference::parse("stable:org.example.multi/1.0.0/x86_64").value();
+        api::types::v1::RepositoryCacheLayersItem item;
+        item.state = repo::LayerState::Ready;
+        item.info.packageInfoV2Module = "binary";
+        item.active = true;
+        item.info.kind = kind;
+        EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo->makeDefaultView(ref, item)));
+        EXPECT_CALL(*repo, getMergedModuleDir(ref, testing::_, testing::_))
+          .WillOnce(
+            testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary" }),
+                           repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
+        EXPECT_CALL(*repo, getLayerItem(ref, "develop"))
+          .WillOnce(Return(repo->moduleView(ref, { "develop" }).front()));
+        EXPECT_CALL(*repo, createTempMergedModuleDirForView(ref, testing::_))
+          .WillOnce(repo->temporaryDirectory(tempDir->path(), "selected-ready-"));
+
+        auto layer = UnresolvedLayer::create(ref, *repo);
+        ASSERT_TRUE(layer);
+        auto resolved = layer->resolve(*repo,
+                                       std::vector<std::string>{ "binary", "develop" },
+                                       std::nullopt,
+                                       true);
+        ASSERT_TRUE(resolved) << resolved.error().message();
+        EXPECT_TRUE(std::filesystem::exists(resolved->getLayerDir().path()));
+    }
 }
 
 TEST_F(RunContextTest, resolveExcludeModules)
@@ -427,33 +596,33 @@ TEST_F(RunContextTest, resolveExcludeModules)
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.exclude";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "base";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "develop", "lang_zh" }));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(testing::DoAll(
+        testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "develop", "lang_zh" }),
+        repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
 
     const auto temporaryParent = tempDir->path();
-    EXPECT_CALL(
-      *repo,
-      createTempMergedModuleDir(testing::_, std::vector<std::string>{ "binary", "lang_zh" }))
-      .WillOnce([temporaryParent](const auto &, const auto &) {
-          return makeTempLayerDir(temporaryParent, "exclude-develop-");
-      });
+    EXPECT_CALL(*repo, createTempMergedModuleDirForView(testing::_, testing::_))
+      .WillOnce(repo->temporaryDirectory(temporaryParent, "exclude-develop-"));
 
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
-    auto result = layer->resolveLayer(std::nullopt, std::vector<std::string>{ "develop" });
+    auto result = layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "develop" }, true);
     ASSERT_TRUE(result.has_value())
       << "Failed to resolve excluding modules: " << result.error().message();
 
-    EXPECT_TRUE(layer->getLayerDir().has_value());
+    EXPECT_TRUE(std::filesystem::exists(result->getLayerDir().path()));
 }
 
 TEST_F(RunContextTest, resolveExcludeModulesReturnsTempMergeError)
@@ -464,92 +633,178 @@ TEST_F(RunContextTest, resolveExcludeModulesReturnsTempMergeError)
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.exclude-error";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "base";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "develop", "lang_zh" }));
-    EXPECT_CALL(
-      *repo,
-      createTempMergedModuleDir(testing::_, std::vector<std::string>{ "binary", "lang_zh" }))
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(testing::DoAll(
+        testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "develop", "lang_zh" }),
+        repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
+    EXPECT_CALL(*repo, createTempMergedModuleDirForView(testing::_, testing::_))
       .WillOnce(Return(LINGLONG_ERR("merge failed")));
 
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
-    auto result = layer->resolveLayer(std::nullopt, std::vector<std::string>{ "develop" });
+    auto result = layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "develop" }, true);
     EXPECT_FALSE(result.has_value());
     EXPECT_TRUE(result.error().message().find("merge failed") != std::string::npos);
-    EXPECT_FALSE(layer->getLayerDir().has_value());
 }
 
-TEST_F(RunContextTest, resolveExcludeModulesSameAsInstalledUsesMergedDir)
+TEST_F(RunContextTest, resolveExcludeModulesSameAsOptimalUsesMergedDir)
 {
     auto ref = package::Reference::parse("stable:org.example.same/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.same";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "base";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "lang_zh" }));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "lang_zh" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
 
-    package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(testing::_, true)).WillOnce(Return(mockLayerDir));
-    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
     EXPECT_CALL(*repo, getLayerDir(testing::_, testing::_)).Times(0);
 
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
-    auto result = layer->resolveLayer(std::nullopt, std::vector<std::string>{ "develop" });
+    auto result = layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "develop" });
     ASSERT_TRUE(result.has_value())
       << "Failed to resolve excluding modules: " << result.error().message();
 
-    EXPECT_TRUE(layer->getLayerDir().has_value());
+    EXPECT_EQ(result->getLayerDir().path(), tempDir->path() / "optimal");
 }
 
-TEST_F(RunContextTest, resolveIncludeModulesSameAsInstalledUsesMergedDir)
+TEST_F(RunContextTest, resolveIncludeModulesSameAsOptimalUsesMergedDir)
 {
     auto ref = package::Reference::parse("stable:org.example.include/1.0.0/x86_64");
     ASSERT_TRUE(ref.has_value()) << "Failed to create reference: " << ref.error().message();
 
     api::types::v1::RepositoryCacheLayersItem mockItem;
+    mockItem.state = repo::LayerState::Ready;
+    mockItem.info.packageInfoV2Module = "binary";
     mockItem.info.id = "org.example.include";
     mockItem.info.version = "1.0.0";
     mockItem.info.kind = "base";
     mockItem.info.channel = "stable";
     mockItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).WillOnce(Return(mockItem));
-    EXPECT_CALL(*repo, getModuleList(*ref))
-      .WillOnce(Return(std::vector<std::string>{ "binary", "lang_zh" }));
+    EXPECT_CALL(*repo, getUsableView(testing::_))
+      .WillOnce(Return(repo->makeDefaultView(*ref, mockItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "lang_zh" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
 
-    package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(testing::_, true)).WillOnce(Return(mockLayerDir));
-    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
     EXPECT_CALL(*repo, getLayerDir(testing::_, testing::_)).Times(0);
 
-    RunContext context(*this->repo);
-    auto layer = RuntimeLayer::create(*ref, context);
+    auto layer = UnresolvedLayer::create(*ref, *repo);
     ASSERT_TRUE(layer.has_value()) << "Failed to create runtime layer: " << layer.error().message();
 
-    auto result = layer->resolveLayer(std::vector<std::string>{ "lang_zh", "binary" });
+    auto result = layer->resolve(*repo, std::vector<std::string>{ "lang_zh", "binary", "binary" });
     ASSERT_TRUE(result.has_value())
       << "Failed to resolve including modules: " << result.error().message();
 
-    EXPECT_TRUE(layer->getLayerDir().has_value());
+    EXPECT_EQ(result->getLayerDir().path(), tempDir->path() / "optimal");
+}
+
+TEST_F(RunContextTest, ExcludingInactiveReadyModuleKeepsActiveMerge)
+{
+    const auto ref = package::Reference::parse("stable:org.example.active/1.0.0/x86_64").value();
+    api::types::v1::RepositoryCacheLayersItem item;
+    item.state = repo::LayerState::Ready;
+    item.info.packageInfoV2Module = "binary";
+    EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo->makeDefaultView(ref, item)));
+    EXPECT_CALL(*repo, getMergedModuleDir(ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "locale" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "active-merge"))));
+    EXPECT_CALL(*repo, getModuleList(testing::_)).Times(0);
+    const package::LayerDir activeDir(tempDir->path() / "active-merge");
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
+
+    auto layer = UnresolvedLayer::create(ref, *repo);
+    ASSERT_TRUE(layer);
+    auto resolved = layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "develop" });
+    ASSERT_TRUE(resolved) << resolved.error().message();
+    EXPECT_EQ(resolved->getLayerDir().path(), activeDir.path());
+}
+
+TEST_F(RunContextTest, ExcludingAllActiveModulesDoesNotLoadOtherReadyModules)
+{
+    const auto ref = package::Reference::parse("stable:org.example.active/1.0.0/x86_64").value();
+    api::types::v1::RepositoryCacheLayersItem item;
+    item.state = repo::LayerState::Ready;
+    item.info.packageInfoV2Module = "binary";
+    EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo->makeDefaultView(ref, item)));
+    EXPECT_CALL(*repo, getMergedModuleDir(ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
+    EXPECT_CALL(*repo, getModuleList(testing::_)).Times(0);
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
+
+    auto layer = UnresolvedLayer::create(ref, *repo);
+    ASSERT_TRUE(layer);
+    EXPECT_FALSE(layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "binary" }));
+}
+
+TEST_F(RunContextTest, ExclusionsUseModulesFromOptimalDirectory)
+{
+    const auto ref = package::Reference::parse("stable:org.example.unknown/1.0.0/x86_64").value();
+    api::types::v1::RepositoryCacheLayersItem item;
+    item.state = repo::LayerState::Ready;
+    item.info.packageInfoV2Module = "binary";
+    EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo->makeDefaultView(ref, item)));
+    EXPECT_CALL(*repo, getMergedModuleDir(ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary", "locale" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
+    EXPECT_CALL(*repo, getModuleList(testing::_)).Times(0);
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
+
+    auto layer = UnresolvedLayer::create(ref, *repo);
+    ASSERT_TRUE(layer);
+    auto resolved = layer->resolve(*repo, std::nullopt, std::vector<std::string>{ "locale" });
+    ASSERT_TRUE(resolved) << resolved.error().message();
+    EXPECT_TRUE(std::filesystem::exists(resolved->getLayerDir().path()));
+}
+
+TEST_F(RunContextTest, ExplicitEmptyModulesDoNotSelectTheDefaultView)
+{
+    const auto ref = package::Reference::parse("stable:org.example.empty/1.0.0/x86_64").value();
+    api::types::v1::RepositoryCacheLayersItem item;
+    item.state = repo::LayerState::Ready;
+    item.info.packageInfoV2Module = "binary";
+    EXPECT_CALL(*repo, getUsableView(ref)).WillOnce(Return(repo->makeDefaultView(ref, item)));
+    EXPECT_CALL(*repo, getMergedModuleDir(ref, testing::_, testing::_))
+      .WillOnce(
+        testing::DoAll(testing::SetArgPointee<1>(std::vector<std::string>{ "binary" }),
+                       repo->mergedDirectory(package::LayerDir(tempDir->path() / "optimal"))));
+    EXPECT_CALL(*repo, getLayerDir(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*repo, createTempMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
+
+    auto layer = UnresolvedLayer::create(ref, *repo);
+    ASSERT_TRUE(layer);
+    EXPECT_FALSE(layer->resolve(*repo, std::vector<std::string>{}));
 }
 
 TEST_F(RunContextTest, resolveRunnableWithApp)
@@ -569,6 +824,8 @@ TEST_F(RunContextTest, resolveRunnableWithApp)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.state = repo::LayerState::Ready;
+    appItem.info.packageInfoV2Module = "binary";
     appItem.info.id = "org.example.runnable";
     appItem.info.version = "1.0.0";
     appItem.info.kind = "app";
@@ -578,6 +835,8 @@ TEST_F(RunContextTest, resolveRunnableWithApp)
     appItem.info.runtime = "org.deepin.runtime/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.state = repo::LayerState::Ready;
+    runtimeItem.info.packageInfoV2Module = "binary";
     runtimeItem.info.id = "org.deepin.runtime";
     runtimeItem.info.version = "23.0.0";
     runtimeItem.info.kind = "runtime";
@@ -586,27 +845,32 @@ TEST_F(RunContextTest, resolveRunnableWithApp)
     runtimeItem.info.base = "org.deepin.base/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .WillOnce(Return(*runtimeRef))
       .WillOnce(Return(*baseRef));
 
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*runtimeRef))
+      .WillOnce(Return(repo->makeDefaultView(*runtimeRef, runtimeItem)));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*runnableRef);
@@ -636,6 +900,7 @@ TEST_F(RunContextTest, dependsResolveSkipsHostRuntimeEnvironment)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.state = repo::LayerState::Ready;
     appItem.info.id = "org.example.runnable";
     appItem.info.version = "1.0.0";
     appItem.info.kind = "app";
@@ -645,6 +910,7 @@ TEST_F(RunContextTest, dependsResolveSkipsHostRuntimeEnvironment)
     appItem.info.runtime = "org.deepin.runtime/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.state = repo::LayerState::Ready;
     runtimeItem.info.id = "org.deepin.runtime";
     runtimeItem.info.version = "23.0.0";
     runtimeItem.info.kind = "runtime";
@@ -653,27 +919,31 @@ TEST_F(RunContextTest, dependsResolveSkipsHostRuntimeEnvironment)
     runtimeItem.info.base = "org.deepin.base/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .WillOnce(Return(*runtimeRef))
       .WillOnce(Return(*baseRef));
 
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*runtimeRef))
+      .WillOnce(Return(repo->makeDefaultView(*runtimeRef, runtimeItem)));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     ResolveOptions opts;
     opts.resolveRuntimeEnvironment = false;
@@ -703,6 +973,8 @@ TEST_F(RunContextTest, resolveRunnableWithRuntime)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.state = repo::LayerState::Ready;
+    runtimeItem.info.packageInfoV2Module = "binary";
     runtimeItem.info.id = "org.deepin.runtime";
     runtimeItem.info.version = "23.0.0";
     runtimeItem.info.kind = "runtime";
@@ -711,22 +983,26 @@ TEST_F(RunContextTest, resolveRunnableWithRuntime)
     runtimeItem.info.base = "org.deepin.base/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(runtimeItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, runtimeItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_)).WillOnce(Return(*baseRef));
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*runnableRef);
@@ -746,17 +1022,20 @@ TEST_F(RunContextTest, resolveRunnableWithBase)
       << "Failed to create reference: " << runnableRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*runnableRef);
@@ -778,13 +1057,16 @@ TEST_F(RunContextTest, resolveRunnableWithInvalidKind)
       << "Failed to create reference: " << runnableRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem invalidItem;
+    invalidItem.state = repo::LayerState::Ready;
+    invalidItem.info.packageInfoV2Module = "binary";
     invalidItem.info.id = "org.example.invalid";
     invalidItem.info.version = "1.0.0";
     invalidItem.info.kind = "invalid";
     invalidItem.info.channel = "stable";
     invalidItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(invalidItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, invalidItem)));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*runnableRef);
@@ -802,17 +1084,20 @@ TEST_F(RunContextTest, resolveHostDynamicPaths)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*baseRef);
@@ -876,6 +1161,50 @@ TEST_F(RunContextTest, resolveHostDynamicPaths)
     }
 }
 
+TEST_F(RunContextTest, SelectedExtensionResolutionFailureStopsContextCreation)
+{
+    LINGLONG_TRACE("resolve a selected extension with an unavailable module view");
+
+    const auto baseRef = package::Reference::parse("stable:org.test.Base/1.0.0/x86_64");
+    const auto extensionRef = package::Reference::parse("stable:org.test.Extension/1.0.0/x86_64");
+    ASSERT_TRUE(baseRef);
+    ASSERT_TRUE(extensionRef);
+
+    repo::LayerItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.id = baseRef->id;
+    baseItem.info.version = baseRef->version.toString();
+    baseItem.info.kind = "base";
+    baseItem.info.channel = baseRef->channel;
+    baseItem.info.arch = { baseRef->arch.toString() };
+    baseItem.info.packageInfoV2Module = "binary";
+
+    auto extensionItem = baseItem;
+    extensionItem.info.id = extensionRef->id;
+    extensionItem.info.kind = "extension";
+
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
+    EXPECT_CALL(*repo, clearReferenceLocal(FuzzyRefIdEq(extensionRef->id), testing::_))
+      .WillOnce(Return(*extensionRef));
+    EXPECT_CALL(*repo, getUsableView(*extensionRef))
+      .WillOnce(Return(repo->makeDefaultView(*extensionRef, extensionItem)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(package::LayerDir(tempDir->path() / "base")));
+    EXPECT_CALL(*repo, getMergedModuleDir(*extensionRef, testing::_, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("extension view is unavailable")));
+
+    RunContext context(*repo);
+    auto result = context.resolve(
+      *baseRef,
+      ResolveOptions{ .extensionRefs = std::vector<std::string>{ extensionRef->toString() } });
+    ASSERT_FALSE(result);
+    EXPECT_FALSE(context.getBaseLayer());
+    EXPECT_TRUE(context.getExtensionLayers().empty());
+    EXPECT_TRUE(context.getContainerId().empty());
+    EXPECT_THAT(result.error().message(), testing::HasSubstr("failed to resolve extension layer"));
+}
+
 TEST_F(RunContextTest, toConfig)
 {
     LINGLONG_TRACE("toConfig");
@@ -897,6 +1226,8 @@ TEST_F(RunContextTest, toConfig)
       << "Failed to create extension reference: " << extensionRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.state = repo::LayerState::Ready;
+    appItem.info.packageInfoV2Module = "binary";
     appItem.info.id = "org.example.runnable";
     appItem.info.version = "1.0.0";
     appItem.info.kind = "app";
@@ -906,6 +1237,8 @@ TEST_F(RunContextTest, toConfig)
     appItem.info.runtime = "org.deepin.runtime/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.state = repo::LayerState::Ready;
+    runtimeItem.info.packageInfoV2Module = "binary";
     runtimeItem.info.id = "org.deepin.runtime";
     runtimeItem.info.version = "23.0.0";
     runtimeItem.info.kind = "runtime";
@@ -914,6 +1247,8 @@ TEST_F(RunContextTest, toConfig)
     runtimeItem.info.base = "org.deepin.base/23.0.0";
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
@@ -921,32 +1256,38 @@ TEST_F(RunContextTest, toConfig)
     baseItem.info.arch = { std::string{ "x86_64" } };
 
     api::types::v1::RepositoryCacheLayersItem extensionItem;
+    extensionItem.state = repo::LayerState::Ready;
+    extensionItem.info.packageInfoV2Module = "binary";
     extensionItem.info.id = "org.example.extension";
     extensionItem.info.version = "1.0.0";
     extensionItem.info.kind = "extension";
     extensionItem.info.channel = "stable";
     extensionItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .Times(AtLeast(2))
       .WillOnce(Return(*runtimeRef))
       .WillOnce(Return(*baseRef))
       .WillOnce(Return(*extensionRef));
 
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
-    EXPECT_CALL(*repo, getLayerItem(*extensionRef, testing::_)).WillOnce(Return(extensionItem));
+    EXPECT_CALL(*repo, getUsableView(*runtimeRef))
+      .WillOnce(Return(repo->makeDefaultView(*runtimeRef, runtimeItem)));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
+    EXPECT_CALL(*repo, getUsableView(*extensionRef))
+      .WillOnce(Return(repo->makeDefaultView(*extensionRef, extensionItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*extensionRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runnableRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
+    EXPECT_CALL(*repo, getMergedModuleDir(*extensionRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     RunContext context(*this->repo);
     auto result = context.resolve(
@@ -999,6 +1340,9 @@ TEST_F(RunContextTest, resolveFromConfig)
     };
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.commit = std::string(64, 'a');
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
@@ -1006,6 +1350,9 @@ TEST_F(RunContextTest, resolveFromConfig)
     baseItem.info.arch = { std::string{ "x86_64" } };
 
     api::types::v1::RepositoryCacheLayersItem runtimeItem;
+    runtimeItem.state = repo::LayerState::Ready;
+    runtimeItem.commit = std::string(64, 'b');
+    runtimeItem.info.packageInfoV2Module = "binary";
     runtimeItem.info.id = "org.deepin.runtime";
     runtimeItem.info.version = "23.0.0";
     runtimeItem.info.kind = "runtime";
@@ -1013,6 +1360,9 @@ TEST_F(RunContextTest, resolveFromConfig)
     runtimeItem.info.arch = { std::string{ "x86_64" } };
 
     api::types::v1::RepositoryCacheLayersItem appItem;
+    appItem.state = repo::LayerState::Ready;
+    appItem.commit = std::string(64, 'c');
+    appItem.info.packageInfoV2Module = "binary";
     appItem.info.id = "org.example.app";
     appItem.info.version = "1.0.0";
     appItem.info.kind = "app";
@@ -1020,26 +1370,22 @@ TEST_F(RunContextTest, resolveFromConfig)
     appItem.info.arch = { std::string{ "x86_64" } };
 
     api::types::v1::RepositoryCacheLayersItem extensionItem;
+    extensionItem.state = repo::LayerState::Ready;
+    extensionItem.commit = std::string(64, 'd');
+    extensionItem.info.packageInfoV2Module = "binary";
     extensionItem.info.id = "org.example.extension";
     extensionItem.info.version = "1.0.0";
     extensionItem.info.kind = "extension";
     extensionItem.info.channel = "stable";
     extensionItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
-    EXPECT_CALL(*repo, getLayerItem(*appRef, testing::_)).WillOnce(Return(appItem));
-    EXPECT_CALL(*repo, getLayerItem(*extensionRef, testing::_)).WillOnce(Return(extensionItem));
-
-    package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*appRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*extensionRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{
+        { *config.base, { { "binary", baseItem.commit } } },
+        { *config.runtime, { { "binary", runtimeItem.commit } } },
+        { *config.app, { { "binary", appItem.commit } } },
+        { extensionRef->toString(), { { "binary", extensionItem.commit } } }
+    };
+    ASSERT_NO_FATAL_FAILURE(repo->recordLayers({ baseItem, runtimeItem, appItem, extensionItem }));
 
     RunContext context(*this->repo);
     auto result = context.resolve(config);
@@ -1047,6 +1393,7 @@ TEST_F(RunContextTest, resolveFromConfig)
 
     const auto &retConfig = context.getConfig();
     EXPECT_EQ(retConfig.version, "1");
+    EXPECT_EQ(retConfig.modules, config.modules);
     EXPECT_TRUE(retConfig.base.has_value());
     EXPECT_EQ(retConfig.base.value(), baseRef->toString());
     EXPECT_TRUE(retConfig.runtime.has_value());
@@ -1084,17 +1431,19 @@ TEST_F(RunContextTest, resolveFromConfigBaseOnly)
     config.extensions = std::nullopt;
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.commit = std::string(64, 'a');
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
-
-    package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{
+        { *config.base, { { "binary", baseItem.commit } } }
+    };
+    ASSERT_NO_FATAL_FAILURE(repo->recordLayers({ baseItem }));
 
     RunContext context(*this->repo);
     auto result = context.resolve(config);
@@ -1115,17 +1464,22 @@ TEST_F(RunContextTest, resolveWithCDIDevicesInOptions)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.commit = std::string(64, 'a');
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(testing::DoAll(testing::SetArgPointee<2>(repo::LayerView{ baseItem }),
+                               repo->mergedDirectory(mockLayerDir)));
 
     const auto specPath = tempDir->path() / "vendor.yaml";
     std::ofstream spec(specPath);
@@ -1163,9 +1517,8 @@ devices:
     EXPECT_EQ(retConfig.cdiDevices->at(0).spec.path, specPath.string());
     EXPECT_FALSE(retConfig.cdiDevices->at(0).spec.checksum.empty());
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    ASSERT_TRUE(retConfig.modules);
+    ASSERT_NO_FATAL_FAILURE(repo->recordLayers({ baseItem }));
 
     RunContext restored(*this->repo);
     result = restored.resolve(retConfig);
@@ -1186,17 +1539,20 @@ TEST_F(RunContextTest, cdiEnvPreservesEqualsInValue)
       << "Failed to create base reference: " << baseRef.error().message();
 
     api::types::v1::RepositoryCacheLayersItem baseItem;
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.info.packageInfoV2Module = "binary";
     baseItem.info.id = "org.deepin.base";
     baseItem.info.version = "23.0.0";
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(repo->mergedDirectory(mockLayerDir));
 
     const auto specPath = tempDir->path() / "vendor-env.yaml";
     std::ofstream spec(specPath);
@@ -1246,6 +1602,20 @@ devices:
     ASSERT_TRUE(builder.getConfig().process.has_value());
     ASSERT_TRUE(builder.getConfig().process->env.has_value());
     EXPECT_THAT(*builder.getConfig().process->env, ::testing::Contains("FOO=a=b"));
+}
+
+TEST_F(RunContextTest, resolveFromConfigRequiresModules)
+{
+    api::types::v1::RunContextConfig config;
+    config.version = "1";
+    config.base = "stable:org.deepin.base/23.0.0/x86_64";
+    EXPECT_CALL(*repo, getLayerItem(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*repo, getMergedModuleDir(testing::_, testing::_, testing::_)).Times(0);
+
+    RunContext context(*repo);
+    auto result = context.resolve(config);
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("missing recorded modules"));
 }
 
 TEST_F(RunContextTest, resolveFromConfigVersionMismatch)
@@ -1808,7 +2178,7 @@ TEST_F(RunContextTest, LayerGettersFailBeforeResolve)
     EXPECT_FALSE(targetLayer.has_value());
     EXPECT_THAT(targetLayer.error().message(), testing::HasSubstr("no layer resolved"));
 
-    auto targetItem = context.getCachedTargetItem();
+    auto targetItem = context.getTargetPrimaryItem();
     EXPECT_FALSE(targetItem.has_value());
     EXPECT_THAT(targetItem.error().message(), testing::HasSubstr("no layer resolved"));
 
@@ -1835,11 +2205,12 @@ TEST_F(RunContextTest, LayerGettersReportResolvedBase)
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir mockLayerDir(tempDir->path() / "merged");
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(mockLayerDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(testing::Invoke(repo->mergedDirectory(mockLayerDir)));
 
     RunContext context(*this->repo);
     auto result = context.resolve(*baseRef, ResolveOptions{});
@@ -1858,7 +2229,7 @@ TEST_F(RunContextTest, LayerGettersReportResolvedBase)
     EXPECT_EQ((*targetLayer).get().getReference().toString(),
               "stable:org.deepin.base/23.0.0/x86_64");
 
-    auto targetItem = context.getCachedTargetItem();
+    auto targetItem = context.getTargetPrimaryItem();
     ASSERT_TRUE(targetItem.has_value());
     EXPECT_EQ(targetItem->info.id, "org.deepin.base");
 
@@ -1913,22 +2284,25 @@ TEST_F(RunContextTest, FillContextCfgAppliesPermissionsEnvironmentAndDisplayHint
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*appRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*appRef))
+      .WillOnce(Return(repo->makeDefaultView(*appRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .WillOnce(Return(*runtimeRef))
       .WillOnce(Return(*baseRef));
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_)).WillOnce(Return(runtimeItem));
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*runtimeRef))
+      .WillOnce(Return(repo->makeDefaultView(*runtimeRef, runtimeItem)));
+    EXPECT_CALL(*repo, getUsableView(*baseRef))
+      .WillOnce(Return(repo->makeDefaultView(*baseRef, baseItem)));
 
     package::LayerDir appDir(tempDir->path() / "app");
     package::LayerDir runtimeDir(tempDir->path() / "runtime");
     package::LayerDir baseDir(tempDir->path() / "base");
-    EXPECT_CALL(*repo, getMergedModuleDir(*appRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(appDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(runtimeDir)));
-    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_))
-      .WillOnce(Return(utils::error::Result<package::LayerDir>(baseDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*appRef, testing::_, testing::_))
+      .WillOnce(testing::Invoke(repo->mergedDirectory(appDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*runtimeRef, testing::_, testing::_))
+      .WillOnce(testing::Invoke(repo->mergedDirectory(runtimeDir)));
+    EXPECT_CALL(*repo, getMergedModuleDir(*baseRef, testing::_, testing::_))
+      .WillOnce(testing::Invoke(repo->mergedDirectory(baseDir)));
 
     RunContext context(*this->repo);
     auto resolved = context.resolve(*appRef);
@@ -1967,7 +2341,8 @@ TEST_F(RunContextTest, resolveRunnableRejectsMalformedRuntime)
     appItem.info.base = "org.deepin.base/23.0.0";
     appItem.info.runtime = "invalid/runtime/ref/extra";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
 
     RunContext context(*repo);
     auto result = context.resolve(*runnableRef);
@@ -1991,7 +2366,8 @@ TEST_F(RunContextTest, resolveRunnableReportsMissingRuntimeLayer)
     appItem.info.base = "org.deepin.base/23.0.0";
     appItem.info.runtime = "org.deepin.runtime/23.0.0";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .WillOnce(Return(LINGLONG_ERR("runtime is not installed")));
 
@@ -2019,15 +2395,16 @@ TEST_F(RunContextTest, resolveRunnableFailsWhenRuntimeLayerItemMissing)
     appItem.info.base = "org.deepin.base/23.0.0";
     appItem.info.runtime = "org.deepin.runtime/23.0.0";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_)).WillOnce(Return(*runtimeRef));
-    EXPECT_CALL(*repo, getLayerItem(*runtimeRef, testing::_))
-      .WillOnce(Return(LINGLONG_ERR("no cached item found")));
+    EXPECT_CALL(*repo, getUsableView(*runtimeRef)).WillOnce(Return(repo::LayerView{}));
 
     RunContext context(*repo);
     auto result = context.resolve(*runnableRef);
     ASSERT_FALSE(result.has_value());
-    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to create runtime layer"));
+    EXPECT_THAT(result.error().message(),
+                ::testing::HasSubstr("failed to create unresolved layer"));
 }
 
 TEST_F(RunContextTest, resolveRunnableRejectsMalformedBase)
@@ -2045,7 +2422,8 @@ TEST_F(RunContextTest, resolveRunnableRejectsMalformedBase)
     appItem.info.arch = { std::string{ "x86_64" } };
     appItem.info.base = "invalid/base/ref/extra";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
 
     RunContext context(*repo);
     auto result = context.resolve(*runnableRef);
@@ -2068,7 +2446,8 @@ TEST_F(RunContextTest, resolveRunnableReportsMissingBaseLayer)
     appItem.info.arch = { std::string{ "x86_64" } };
     appItem.info.base = "org.deepin.base/23.0.0";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_))
       .WillOnce(Return(LINGLONG_ERR("base is not installed")));
 
@@ -2095,15 +2474,16 @@ TEST_F(RunContextTest, resolveRunnableFailsWhenBaseLayerItemMissing)
     appItem.info.arch = { std::string{ "x86_64" } };
     appItem.info.base = "org.deepin.base/23.0.0";
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(appItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, appItem)));
     EXPECT_CALL(*repo, clearReferenceLocal(testing::_, testing::_)).WillOnce(Return(*baseRef));
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_))
-      .WillOnce(Return(LINGLONG_ERR("no cached item found")));
+    EXPECT_CALL(*repo, getUsableView(*baseRef)).WillOnce(Return(repo::LayerView{}));
 
     RunContext context(*repo);
     auto result = context.resolve(*runnableRef);
     ASSERT_FALSE(result.has_value());
-    EXPECT_THAT(result.error().message(), ::testing::HasSubstr("failed to create runtime layer"));
+    EXPECT_THAT(result.error().message(),
+                ::testing::HasSubstr("failed to create unresolved layer"));
 }
 
 TEST_F(RunContextTest, resolveRunnableRejectsMalformedManualExtension)
@@ -2120,7 +2500,8 @@ TEST_F(RunContextTest, resolveRunnableRejectsMalformedManualExtension)
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
 
-    EXPECT_CALL(*repo, getLayerItem(*runnableRef, testing::_)).WillOnce(Return(baseItem));
+    EXPECT_CALL(*repo, getUsableView(*runnableRef))
+      .WillOnce(Return(repo->makeDefaultView(*runnableRef, baseItem)));
 
     ResolveOptions opts;
     opts.extensionRefs = std::vector<std::string>{ "invalid/extension/ref/extra" };
@@ -2146,6 +2527,7 @@ TEST_F(RunContextTest, resolveConfigRequiresBaseLayer)
 {
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.modules.emplace();
     config.base = "";
 
     RunContext context(*repo);
@@ -2158,6 +2540,7 @@ TEST_F(RunContextTest, resolveConfigRejectsInvalidBaseReference)
 {
     api::types::v1::RunContextConfig config;
     config.version = "1";
+    config.modules.emplace();
     config.base = "not/a/valid/reference/at/all";
 
     RunContext context(*repo);
@@ -2177,13 +2560,20 @@ TEST_F(RunContextTest, resolveConfigRejectsUnknownExtensionTarget)
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.commit = std::string(64, 'a');
+    baseItem.info.packageInfoV2Module = "binary";
 
     api::types::v1::RunContextConfig config;
     config.version = "1";
     config.base = "stable:org.dde.base/23.0.0/x86_64";
     config.extensions = std::map<std::string, std::vector<std::string>>{
         { "stable:org.other.app/1.0.0/x86_64", { "stable:org.dde.extension/1.0.0/x86_64" } },
+    };
+
+    ASSERT_NO_FATAL_FAILURE(repo->recordLayers({ baseItem }));
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{
+        { *config.base, { { "binary", baseItem.commit } } }
     };
 
     RunContext context(*repo);
@@ -2205,13 +2595,15 @@ TEST_F(RunContextTest, resolveConfigRejectsNonExtensionLayer)
     baseItem.info.kind = "base";
     baseItem.info.channel = "stable";
     baseItem.info.arch = { std::string{ "x86_64" } };
-    EXPECT_CALL(*repo, getLayerItem(*baseRef, testing::_)).WillOnce(Return(baseItem));
+    baseItem.state = repo::LayerState::Ready;
+    baseItem.commit = std::string(64, 'a');
+    baseItem.info.packageInfoV2Module = "binary";
 
     api::types::v1::RepositoryCacheLayersItem wrongItem = baseItem;
     wrongItem.info.id = "org.dde.extension";
     wrongItem.info.version = "1.0.0";
     wrongItem.info.kind = "app";
-    EXPECT_CALL(*repo, getLayerItem(*extRef, testing::_)).WillOnce(Return(wrongItem));
+    wrongItem.commit = std::string(64, 'b');
 
     api::types::v1::RunContextConfig config;
     config.version = "1";
@@ -2219,6 +2611,12 @@ TEST_F(RunContextTest, resolveConfigRejectsNonExtensionLayer)
     config.extensions = std::map<std::string, std::vector<std::string>>{
         { "stable:org.dde.base/23.0.0/x86_64", { "stable:org.dde.extension/1.0.0/x86_64" } },
     };
+
+    ASSERT_NO_FATAL_FAILURE(repo->recordLayers({ baseItem, wrongItem }));
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{
+        { *config.base, { { "binary", baseItem.commit } } }
+    };
+    (*config.modules)[extRef->toString()] = { { "binary", wrongItem.commit } };
 
     RunContext context(*repo);
     auto result = context.resolve(config);

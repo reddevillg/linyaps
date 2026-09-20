@@ -24,6 +24,16 @@ namespace linglong {
 namespace api {
 namespace types {
 namespace v1 {
+enum class RepositoryLayerState : int;
+}
+}
+}
+}
+
+namespace linglong {
+namespace api {
+namespace types {
+namespace v1 {
 /**
 * stores the full module name with repo name and the corresponding ostree commit
 */
@@ -35,11 +45,15 @@ using nlohmann::json;
 */
 struct RepositoryCacheLayersItem {
 /**
+* this primary layer is the currently published application view
+*/
+std::optional<bool> active;
+/**
 * ostree commit hash
 */
 std::string commit;
 /**
-* deleted mark
+* exclude from resolution and schedule removal
 */
 std::optional<bool> deleted;
 PackageInfoV2 info;
@@ -47,6 +61,7 @@ PackageInfoV2 info;
 * which repo is this app belongs to
 */
 std::string repo;
+std::optional<RepositoryLayerState> state;
 };
 }
 }

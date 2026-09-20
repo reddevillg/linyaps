@@ -346,11 +346,11 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     explicit MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(path, makeRepoConfig())
+        : repo::OSTreeRepo(path)
     {
     }
 
-    bool initialize() { return this->init(true).has_value(); }
+    bool initialize() { return this->createNew(makeRepoConfig()).has_value(); }
 
     MOCK_METHOD(utils::error::Result<package::Reference>,
                 clearReferenceLocal,
@@ -374,7 +374,7 @@ public:
                 (override, noexcept));
     MOCK_METHOD(utils::error::Result<package::ReferenceWithRepo>,
                 latestRemoteReference,
-                (const package::FuzzyReference &),
+                (const package::FuzzyReference &, const std::string &module),
                 (override, const, noexcept));
 };
 
@@ -610,15 +610,15 @@ TEST_F(CliCommandTest, InstallRunsTaskAndPrintsSuccess)
 
 TEST_F(CliCommandTest, InstallFromFileRunsTaskAndPrintsSuccess)
 {
-    const auto packagePath = tempDir->path() / "org.example.App_1.0_x86_64_binary.layer";
-    std::ofstream(packagePath) << "layer placeholder";
+    const auto packagePath = tempDir->path() / "org.example.App_1.0_x86_64.uab";
+    std::ofstream(packagePath) << "uab placeholder";
     publishTask(commonResult("installed from file"));
 
     EXPECT_CALL(*printer, printMessage("installed from file"));
 
     EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = packagePath.string() }), 0);
     EXPECT_EQ(pkgManService->lastMethod, QStringLiteral("InstallFromFile"));
-    EXPECT_EQ(pkgManService->lastParams.value("fileType").toString(), QStringLiteral("layer"));
+    EXPECT_EQ(pkgManService->lastParams.value("fileType").toString(), QStringLiteral("uab"));
 }
 
 TEST_F(CliCommandTest, InstallMapsKnownErrorCodesToUserMessages)
@@ -1415,7 +1415,7 @@ TEST_F(CliCommandTest, SizeReportsImportedModulesAndSortOrders)
 {
     const auto repoRoot = tempDir->path() / "size-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1471,7 +1471,7 @@ TEST_F(CliCommandTest, DependsBuildsTreeForImportedApplications)
 {
     const auto repoRoot = tempDir->path() / "depends-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1526,7 +1526,7 @@ TEST_F(CliCommandTest, ListReportsImportedLayersAndFiltersByType)
 {
     const auto repoRoot = tempDir->path() / "list-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1576,8 +1576,8 @@ TEST_F(CliCommandTest, ListUpgradableReportsNewerRemoteVersions)
         .repo = makeRepoConfig().repos.front(),
         .reference = *remoteRef,
     };
-    ON_CALL(*repoOwner, latestRemoteReference(testing::_))
-      .WillByDefault(testing::Invoke([remote](const package::FuzzyReference &)
+    ON_CALL(*repoOwner, latestRemoteReference(testing::_, testing::_))
+      .WillByDefault(testing::Invoke([remote](const package::FuzzyReference &, const std::string &)
                                        -> utils::error::Result<package::ReferenceWithRepo> {
           return remote;
       }));
@@ -1602,7 +1602,7 @@ TEST_F(CliCommandTest, RunWithContextResolvesImportedLayersAndReportsRuntimeFail
     linglong::utils::EnvironmentVariableGuard homeGuard("HOME", tempDir->path().string());
     const auto repoRoot = tempDir->path() / "run-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1630,9 +1630,6 @@ TEST_F(CliCommandTest, RunWithContextResolvesImportedLayersAndReportsRuntimeFail
     ASSERT_TRUE(importInfo(runtimeInfo));
     ASSERT_TRUE(importInfo(appInfo));
 
-    auto merged = realRepo->mergeModules();
-    ASSERT_TRUE(merged.has_value()) << merged.error().message();
-
     cli->setRepo(realRepo.get());
 
     auto config = v1::RunContextConfig{
@@ -1641,6 +1638,15 @@ TEST_F(CliCommandTest, RunWithContextResolvesImportedLayersAndReportsRuntimeFail
         .runtime = "stable:org.deepin.runtime/23.0.0/x86_64",
         .version = "1",
     };
+
+    config.modules = std::map<std::string, std::map<std::string, std::string>>{};
+    for (const auto &reference : { *config.base, *config.runtime, *config.app }) {
+        auto ref = package::Reference::parse(reference);
+        ASSERT_TRUE(ref);
+        auto item = realRepo->getLayerItem(*ref);
+        ASSERT_TRUE(item);
+        (*config.modules)[reference][item->info.packageInfoV2Module] = item->commit;
+    }
 
     EXPECT_CALL(*printer, printErr(testing::_)).Times(testing::AtLeast(1));
 
@@ -1667,7 +1673,7 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
     linglong::utils::EnvironmentVariableGuard homeGuard("HOME", tempDir->path().string());
     const auto repoRoot = tempDir->path() / "run-cache-repo";
     std::filesystem::create_directories(repoRoot);
-    auto created = repo::OSTreeRepo::create(repoRoot, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto realRepo = std::move(*created);
 
@@ -1695,8 +1701,6 @@ TEST_F(CliCommandTest, RunPreparesImportedApplicationAndReportsCacheFailure)
     ASSERT_TRUE(importInfo(runtimeInfo));
     ASSERT_TRUE(importInfo(appInfo));
 
-    auto merged = realRepo->mergeModules();
-    ASSERT_TRUE(merged.has_value()) << merged.error().message();
     cli->setRepo(realRepo.get());
 
     useError(static_cast<int>(utils::error::ErrorCode::AppInstallFailed), "cache unavailable");

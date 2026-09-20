@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 #include <fcntl.h>
@@ -29,7 +30,9 @@
 
 using namespace linglong;
 using ::testing::_;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
+using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::InSequence;
 using ::testing::Invoke;
@@ -41,18 +44,28 @@ namespace {
 class MockRepo : public repo::OSTreeRepo
 {
 public:
-    MockRepo(const std::filesystem::path &path,
-             api::types::v1::RepoConfigV2 config =
-               api::types::v1::RepoConfigV2{
-                 .defaultRepo = "",
-                 .repos = {},
-                 .version = 2,
-               })
-        : repo::OSTreeRepo(path, std::move(config))
+    explicit MockRepo(const std::filesystem::path &path)
+        : repo::OSTreeRepo(path)
     {
+        ON_CALL(*this, getDefaultView(_)).WillByDefault([this](const package::Reference &ref) {
+            return repo::OSTreeRepo::getDefaultView(ref);
+        });
     }
 
-    bool initialize() { return this->init(true).has_value(); }
+    utils::error::Result<void> initialize(api::types::v1::RepoConfigV2 config) noexcept
+    {
+        return createNew(std::move(config));
+    }
+
+    bool initialize()
+    {
+        return initialize(api::types::v1::RepoConfigV2{
+                            .defaultRepo = "stable",
+                            .repos = { api::types::v1::Repo{ .name = "stable",
+                                                             .url = "https://example.com/repo" } },
+                            .version = 2 })
+          .has_value();
+    }
 
     std::filesystem::path defaultSharedDir() const noexcept { return this->getDefaultSharedDir(); }
 
@@ -61,6 +74,10 @@ public:
     MOCK_METHOD(utils::error::Result<std::vector<api::types::v1::PackageInfoV2>>,
                 listLocal,
                 (),
+                (override, const, noexcept));
+    MOCK_METHOD(repo::LayerView,
+                getDefaultView,
+                (const package::Reference &ref),
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::Reference>,
                 clearReferenceLocal,
@@ -72,7 +89,7 @@ public:
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<package::ReferenceWithRepo>,
                 latestRemoteReference,
-                (const package::FuzzyReference &fuzzyRef),
+                (const package::FuzzyReference &fuzzyRef, const std::string &module),
                 (override, const, noexcept));
     MOCK_METHOD(utils::error::Result<repo::RemotePackages>,
                 matchRemoteByPriority,
@@ -306,7 +323,13 @@ std::optional<ImportedLayer> importLayer(repo::OSTreeRepo &targetRepo,
         return std::nullopt;
     }
 
-    return ImportedLayer{ .reference = *ref, .item = std::move(*imported) };
+    for (const auto &item : targetRepo.getRefItems(*ref)) {
+        if (item.info.packageInfoV2Module == module) {
+            return ImportedLayer{ .reference = *ref, .item = item };
+        }
+    }
+    ADD_FAILURE() << "imported module was not registered";
+    return std::nullopt;
 }
 
 class CliTest : public ::testing::Test
@@ -340,6 +363,20 @@ protected:
         containerBuilder.reset();
         repo.reset();
         tempDir.reset();
+    }
+
+    void expectDefaultAppView(const std::string &reference)
+    {
+        const auto ref = package::Reference::parse(reference).value();
+        api::types::v1::PackageInfoV2 info;
+        info.arch = { ref.arch.toString() };
+        info.channel = ref.channel;
+        info.id = ref.id;
+        info.kind = "app";
+        info.packageInfoV2Module = "binary";
+        info.version = ref.version.toString();
+        EXPECT_CALL(*repo, getDefaultView(ref))
+          .WillOnce(Return(repo::LayerView{ { .info = std::move(info) } }));
     }
 
     std::unique_ptr<MockPrinter> printer;
@@ -554,16 +591,18 @@ TEST_F(CliTest, failedTaskStateDoesNotPrintErrorAsProgress)
 
 TEST_F(CliTest, remoteInfoPrintsFetchedPackageFromSpecifiedRepo)
 {
-    repo = std::make_unique<MockRepo>(
-      tempDir->path() / "remote-info-repo",
-      api::types::v1::RepoConfigV2{
-        .defaultRepo = "stable",
-        .repos = { api::types::v1::Repo{ .alias = "primary",
-                                         .name = "stable",
-                                         .priority = 0,
-                                         .url = "https://example.com/repo" } },
-        .version = 2,
-      });
+    const auto repoPath = tempDir->path() / "remote-info-repo";
+    ASSERT_TRUE(std::filesystem::create_directories(repoPath));
+    repo = std::make_unique<MockRepo>(repoPath);
+    auto initialized = repo->initialize(api::types::v1::RepoConfigV2{
+      .defaultRepo = "stable",
+      .repos = { api::types::v1::Repo{ .alias = "primary",
+                                       .name = "stable",
+                                       .priority = 0,
+                                       .url = "https://example.com/repo" } },
+      .version = 2,
+    });
+    ASSERT_TRUE(initialized.has_value()) << initialized.error().message();
     const auto fetchedInfo = makeRemotePackageInfo();
 
     EXPECT_CALL(*repo, matchRemoteByPriority(_, _))
@@ -852,6 +891,8 @@ TEST_F(CliRepoAndPackageManagerTest, getPkgManUsesPeerModePackageManagerWhenPeer
 
 TEST_F(CliTest, listUpgradableOnlyApp)
 {
+    expectDefaultAppView("main:id1/1.0.0/x86_64");
+
     EXPECT_CALL(*repo, listLocal())
       .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ api::types::v1::PackageInfoV2{
         .arch = std::vector<std::string>{ "x86_64" },
@@ -862,7 +903,7 @@ TEST_F(CliTest, listUpgradableOnlyApp)
         .version = "1.0.0",
       } }));
 
-    EXPECT_CALL(*repo, latestRemoteReference(_))
+    EXPECT_CALL(*repo, latestRemoteReference(testing::_, testing::_))
       .WillOnce(Return(package::ReferenceWithRepo{
         .repo = api::types::v1::Repo{ .name = "repo1" },
         .reference = package::Reference::parse("main:id1/2.0.0/x86_64").value() }));
@@ -879,6 +920,8 @@ TEST_F(CliTest, listUpgradableOnlyApp)
 
 TEST_F(CliTest, listUpgradableMultiKind)
 {
+    expectDefaultAppView("main:id1/1.0.0/x86_64");
+
     EXPECT_CALL(*repo, listLocal())
       .WillOnce(Return(
         std::vector<api::types::v1::PackageInfoV2>{ api::types::v1::PackageInfoV2{
@@ -898,7 +941,7 @@ TEST_F(CliTest, listUpgradableMultiKind)
                                                       .version = "1.0.0",
                                                     } }));
 
-    EXPECT_CALL(*repo, latestRemoteReference(_))
+    EXPECT_CALL(*repo, latestRemoteReference(testing::_, testing::_))
       .WillOnce(Return(package::ReferenceWithRepo{
         .repo = api::types::v1::Repo{ .name = "repo1" },
         .reference = package::Reference::parse("main:id1/2.0.0/x86_64").value() }));
@@ -913,9 +956,15 @@ TEST_F(CliTest, listUpgradableMultiKind)
     cli->list(cli::ListOptions{ .showUpgradeList = true });
 }
 
-TEST_F(CliTest, listUpgradableMultiApp)
+TEST_F(CliTest, listUpgradableMultiAppUsesOnlyDefaultChannel)
 {
-    LINGLONG_TRACE("listUpgradableMultiApp");
+    LINGLONG_TRACE("list upgrades only for each application's default source");
+
+    expectDefaultAppView("main:id1/1.0.0/x86_64");
+    expectDefaultAppView("main:id2/1.0.0/x86_64");
+    EXPECT_CALL(*repo,
+                getDefaultView(package::Reference::parse("private:id2/1.0.0/x86_64").value()))
+      .Times(0);
 
     EXPECT_CALL(*repo, listLocal())
       .WillOnce(Return(
@@ -944,14 +993,27 @@ TEST_F(CliTest, listUpgradableMultiApp)
                                                       .version = "1.0.0",
                                                     } }));
 
-    EXPECT_CALL(*repo, latestRemoteReference(_))
+    EXPECT_CALL(*repo,
+                latestRemoteReference(AllOf(Field(&package::FuzzyReference::id, "id1"),
+                                            Field(&package::FuzzyReference::channel,
+                                                  std::optional<std::string>{ "main" })),
+                                      testing::_))
       .WillOnce(Return(package::ReferenceWithRepo{
         .repo = api::types::v1::Repo{ .name = "repo1" },
-        .reference = package::Reference::parse("main:id1/1.0.0/x86_64").value() }))
-      .WillOnce(Return(LINGLONG_ERR("")))
+        .reference = package::Reference::parse("main:id1/1.0.0/x86_64").value() }));
+    EXPECT_CALL(*repo,
+                latestRemoteReference(AllOf(Field(&package::FuzzyReference::id, "id2"),
+                                            Field(&package::FuzzyReference::channel,
+                                                  std::optional<std::string>{ "main" })),
+                                      testing::_))
       .WillOnce(Return(package::ReferenceWithRepo{
         .repo = api::types::v1::Repo{ .name = "repo1" },
-        .reference = package::Reference::parse("private:id2/2.0.0/x86_64").value() }));
+        .reference = package::Reference::parse("main:id2/2.0.0/x86_64").value() }));
+    EXPECT_CALL(*repo,
+                latestRemoteReference(
+                  Field(&package::FuzzyReference::channel, std::optional<std::string>{ "private" }),
+                  testing::_))
+      .Times(0);
 
     EXPECT_CALL(*printer,
                 printUpgradeList(ElementsAre(api::types::v1::UpgradeListResult{
@@ -975,6 +1037,8 @@ TEST_F(CliTest, listUpgradableNoUpgrade)
 {
     LINGLONG_TRACE("listUpgradableMultiApp");
 
+    expectDefaultAppView("main:id1/1.0.0/x86_64");
+
     EXPECT_CALL(*repo, listLocal())
       .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ api::types::v1::PackageInfoV2{
         .arch = std::vector<std::string>{ "x86_64" },
@@ -985,7 +1049,8 @@ TEST_F(CliTest, listUpgradableNoUpgrade)
         .version = "1.0.0",
       } }));
 
-    EXPECT_CALL(*repo, latestRemoteReference(_)).WillOnce(Return(LINGLONG_ERR("")));
+    EXPECT_CALL(*repo, latestRemoteReference(testing::_, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("")));
 
     EXPECT_CALL(*printer, printUpgradeList(IsEmpty())).WillOnce(Return());
     cli->list(cli::ListOptions{ .showUpgradeList = true });
@@ -1010,6 +1075,7 @@ TEST_F(CliTest, contentPreferDesktopFromDefaultSharedDir)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1051,6 +1117,7 @@ TEST_F(CliTest, contentResolvesDesktopFromSymlinkedEntriesShareDir)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1092,6 +1159,7 @@ TEST_F(CliTest, contentResolvesOverlayDesktopFromSymlinkedEntriesShareDir)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1125,6 +1193,7 @@ TEST_F(CliTest, contentFallbackDesktopToOverlaySharedDir)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1159,6 +1228,7 @@ TEST_F(CliTest, contentMapsLegacySystemdUserPathToExportedLibPath)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1195,6 +1265,7 @@ TEST_F(CliTest, contentPrefersLibSystemdUserOverLegacySharePath)
     api::types::v1::RepositoryCacheLayersItem layerItem;
     layerItem.commit = commit;
     layerItem.info.kind = "app";
+    layerItem.state = repo::LayerState::Ready;
 
     EXPECT_CALL(*repo, clearReferenceLocal(_, _)).WillOnce(Return(*ref));
     EXPECT_CALL(*repo, getLayerItem(_, _))
@@ -1228,16 +1299,17 @@ TEST_F(CliTest, searchReportsErrorWhenNoRepoConfigured)
 
 TEST_F(CliTest, searchReportsErrorWhenSpecifiedRepoDoesNotExist)
 {
-    repo = std::make_unique<MockRepo>(
-      tempDir->path() / "search-repo",
-      api::types::v1::RepoConfigV2{
-        .defaultRepo = "stable",
-        .repos = { api::types::v1::Repo{ .alias = "primary",
-                                         .name = "stable",
-                                         .priority = 0,
-                                         .url = "https://example.com/repo" } },
-        .version = 2,
-      });
+    const auto repoPath = tempDir->path() / "search-repo";
+    std::filesystem::create_directories(repoPath);
+    repo = std::make_unique<MockRepo>(repoPath);
+    ASSERT_TRUE(repo->initialize(api::types::v1::RepoConfigV2{
+      .defaultRepo = "stable",
+      .repos = { api::types::v1::Repo{ .alias = "primary",
+                                       .name = "stable",
+                                       .priority = 0,
+                                       .url = "https://example.com/repo" } },
+      .version = 2,
+    }));
 
     cli::SearchOptions options;
     options.appid = "org.example";
@@ -1626,15 +1698,16 @@ TEST_F(CliTest, pruneReportsPackageManagerError)
 
 TEST_F(CliTest, searchReportsPackageManagerError)
 {
-    repo = std::make_unique<MockRepo>(
-      tempDir->path(),
-      api::types::v1::RepoConfigV2{
-        .defaultRepo = "stable",
-        .repos = { api::types::v1::Repo{ .name = "stable",
-                                         .priority = 0,
-                                         .url = "https://example.com/repo" } },
-        .version = 2,
-      });
+    const auto repoPath = tempDir->path();
+    std::filesystem::create_directories(repoPath);
+    repo = std::make_unique<MockRepo>(repoPath);
+    ASSERT_TRUE(repo->initialize(api::types::v1::RepoConfigV2{
+      .defaultRepo = "stable",
+      .repos = { api::types::v1::Repo{ .name = "stable",
+                                       .priority = 0,
+                                       .url = "https://example.com/repo" } },
+      .version = 2,
+    }));
 
     EXPECT_CALL(*cli, getPkgMan()).WillOnce(Return(makePackageManagerError("no package manager")));
     EXPECT_CALL(*printer, printErr(_)).Times(1);

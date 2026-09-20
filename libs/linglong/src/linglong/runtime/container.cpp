@@ -197,7 +197,7 @@ auto ContainerContext::setupOverlayFS(RunContext &context, bool persistent)
     }
 
     auto overlayInternal = *this->appCache / "overlay";
-    auto overlayFS = driver->createOverlayFS({ baseLayer->getLayerDir()->filesDirPath() },
+    auto overlayFS = driver->createOverlayFS({ baseLayer->getLayerDir().filesDirPath() },
                                              overlayInternal,
                                              this->bundleDir,
                                              persistent);

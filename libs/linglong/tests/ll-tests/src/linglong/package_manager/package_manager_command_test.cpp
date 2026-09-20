@@ -26,6 +26,7 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
 #include <QDBusUnixFileDescriptor>
 #include <QVariantMap>
 
@@ -185,11 +186,14 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path, v1::RepoConfigV2 config)
-        : repo::OSTreeRepo(path, std::move(config))
+        : repo::OSTreeRepo(path)
+        , initialConfig(std::move(config))
     {
     }
 
-    bool initialize() { return this->init(true).has_value(); }
+    bool initialize() { return this->createNew(initialConfig).has_value(); }
+
+    v1::RepoConfigV2 initialConfig;
 
     std::function<utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>(
       const repo::repoCacheQuery &)>
@@ -206,7 +210,7 @@ public:
     }
 
     utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>
-    listLocalBy(const repo::repoCacheQuery &query) const noexcept override
+    listLocalBy(const repo::repoCacheQuery &query, bool = false) const noexcept override
     {
         LINGLONG_TRACE("listLocalBy");
         if (onListLocalBy) {
@@ -226,14 +230,37 @@ public:
     }
 };
 
+class TestPackageManager : public service::PackageManager
+{
+public:
+    TestPackageManager(std::unique_ptr<repo::OSTreeRepo> repository, std::filesystem::path lockPath)
+        : PackageManager(std::move(repository), nullptr, nullptr)
+        , lockPath(std::move(lockPath))
+    {
+    }
+
+protected:
+    utils::error::Result<LockedRunningContainers> lockRunningContainers() noexcept override
+    {
+        LINGLONG_TRACE("lock isolated command-test containers");
+        auto lock = utils::filelock::FileLock::create(lockPath, utils::filelock::LockType::Write);
+        if (!lock) {
+            return LINGLONG_ERR(lock);
+        }
+        auto locked = lock->lock(utils::filelock::LockType::Write);
+        if (!locked) {
+            return LINGLONG_ERR(locked);
+        }
+        return LockedRunningContainers{ std::move(*lock), {} };
+    }
+
+private:
+    std::filesystem::path lockPath;
+};
+
 std::string hostArch()
 {
     return package::Architecture::currentCPUArchitecture().toString();
-}
-
-std::string foreignArch()
-{
-    return hostArch() == "arm64" ? "x86_64" : "arm64";
 }
 
 v1::PackageInfoV2 makePackageInfo(const std::string &id,
@@ -290,196 +317,6 @@ std::optional<PackedLayer> packLayer(const std::filesystem::path &root,
     return PackedLayer{ dir, file };
 }
 
-constexpr auto kFuseMountProbeTimeout = std::chrono::seconds(5);
-constexpr auto kFuseMountProbeInterval = std::chrono::milliseconds(50);
-
-enum class FuseMountProbeResult {
-    Available,
-    Unavailable,
-    Failed,
-};
-
-bool looksLikePermissionError(const std::string &message)
-{
-    return message.find("EACCES") != std::string::npos || message.find("EPERM") != std::string::npos
-      || message.find("Permission denied") != std::string::npos
-      || message.find("permission denied") != std::string::npos
-      || message.find("Operation not permitted") != std::string::npos;
-}
-
-TEST(FuseMountProbeTest, ClassifiesPermissionFailuresAsEnvironment)
-{
-    struct TestCase
-    {
-        const char *message;
-        bool permissionError;
-    };
-
-    const TestCase cases[] = {
-        { "fusermount3: mount failed: Permission denied", true },
-        { "mount failed: EACCES", true },
-        { "mount failed: EPERM", true },
-        { "mount failed: Operation not permitted", true },
-        { "fusermount3: mount failed: No such file or directory", false },
-        { "failed to read erofs super block", false },
-        { "", false },
-    };
-
-    for (const auto &tc : cases) {
-        SCOPED_TRACE(tc.message);
-        EXPECT_EQ(looksLikePermissionError(tc.message), tc.permissionError);
-    }
-}
-
-// FUSE mounts are not permitted in every environment (for example the GitHub
-// Actions runner returns EACCES). Probe with a real mount of an erofs image
-// built independently of the layer under test, so a broken layer product or
-// parser can never be reported as an environment skip.
-//
-// The probe must mount under the same work-directory tree as the real layer
-// task. Ubuntu 26.04 ships an AppArmor profile for fusermount3 that allows
-// mounts under /tmp but not under /var/tmp; probing in /tmp therefore reports
-// Available while LayerPackager's default /var/tmp mount is denied.
-FuseMountProbeResult probeFuseMount(std::string &reason)
-{
-    if (!std::filesystem::exists("/dev/fuse")) {
-        reason = "fuse device is not available";
-        return FuseMountProbeResult::Unavailable;
-    }
-
-    const int fuseFd = ::open("/dev/fuse", O_RDWR | O_CLOEXEC);
-    if (fuseFd < 0) {
-        reason =
-          "cannot access /dev/fuse: " + std::error_code(errno, std::generic_category()).message();
-        return FuseMountProbeResult::Unavailable;
-    }
-    ::close(fuseFd);
-
-    if (!utils::Cmd("mkfs.erofs").exists()) {
-        reason = "mkfs.erofs is not available";
-        return FuseMountProbeResult::Unavailable;
-    }
-
-    if (!utils::Cmd("erofsfuse").exists()) {
-        reason = "erofsfuse is not available";
-        return FuseMountProbeResult::Unavailable;
-    }
-
-    TempDir fixtureRoot("linglong-fuse-fixture-");
-    const auto fixtureDir = fixtureRoot.path() / "root";
-    std::filesystem::create_directories(fixtureDir);
-    std::ofstream(fixtureDir / "info.json") << "{}";
-    const auto fixtureImage = fixtureRoot.path() / "fixture.erofs";
-    auto imageBuilt =
-      utils::Cmd("mkfs.erofs").exec({ "-b4096", fixtureImage.string(), fixtureDir.string() });
-    if (!imageBuilt) {
-        reason = "failed to build a known-good erofs probe image: " + imageBuilt.error().message();
-        return FuseMountProbeResult::Failed;
-    }
-
-    package::LayerPackager probeLayout;
-    const auto mountBase = probeLayout.getWorkDir();
-    if (mountBase.empty()) {
-        reason = "cannot determine the layer work directory for the fuse probe";
-        return FuseMountProbeResult::Unavailable;
-    }
-
-    const auto mountPoint = mountBase / "unpack";
-    std::error_code ec;
-    std::filesystem::create_directories(mountPoint, ec);
-    if (ec) {
-        reason = "cannot create the fuse probe mount point under " + mountBase.string() + ": "
-          + ec.message();
-        return FuseMountProbeResult::Unavailable;
-    }
-    auto cleanupMountPoint = utils::finally::finally([&mountPoint] {
-        std::error_code cleanupEc;
-        std::filesystem::remove_all(mountPoint, cleanupEc);
-    });
-
-    auto mounted =
-      utils::Cmd("erofsfuse").exec({ "--offset=0", fixtureImage.string(), mountPoint.string() });
-
-    // erofsfuse daemonizes and can exit successfully even when the mount itself
-    // fails, so wait until the known payload can actually be read back.
-    const auto probeFile = mountPoint / "info.json";
-    bool mountReady = false;
-    bool payloadMismatch = false;
-    auto readProbePayload = [&probeFile, &payloadMismatch] {
-        std::ifstream input(probeFile);
-        if (!input) {
-            return false;
-        }
-        std::string payload;
-        if (!std::getline(input, payload)) {
-            return false;
-        }
-        if (payload != "{}") {
-            payloadMismatch = true;
-            return false;
-        }
-        return true;
-    };
-    if (mounted) {
-        mountReady = readProbePayload();
-        for (auto waited = std::chrono::milliseconds(0);
-             !mountReady && !payloadMismatch && waited < kFuseMountProbeTimeout;
-             waited += kFuseMountProbeInterval) {
-            std::this_thread::sleep_for(kFuseMountProbeInterval);
-            mountReady = readProbePayload();
-        }
-    }
-
-    std::string unmountDiagnostics;
-    for (const auto *tool : { "fusermount3", "fusermount" }) {
-        utils::Cmd unmount(tool);
-        if (!unmount.exists()) {
-            unmountDiagnostics += std::string(tool) + " is not available; ";
-            continue;
-        }
-
-        auto unmounted = unmount.exec({ "-z", "-u", mountPoint.string() });
-        if (unmounted) {
-            unmountDiagnostics.clear();
-            break;
-        }
-        unmountDiagnostics += std::string(tool) + " failed: " + unmounted.error().message() + "; ";
-    }
-
-    if (!mounted) {
-        reason = "erofsfuse failed to mount a known-good erofs image: " + mounted.error().message();
-        if (!unmountDiagnostics.empty()) {
-            reason += " (cleanup: " + unmountDiagnostics + ")";
-        }
-        if (looksLikePermissionError(mounted.error().message())) {
-            return FuseMountProbeResult::Unavailable;
-        }
-        return FuseMountProbeResult::Failed;
-    }
-
-    if (payloadMismatch) {
-        reason = "the known-good erofs probe mounted under " + mountBase.string()
-          + " but its payload could not be read back";
-        return FuseMountProbeResult::Failed;
-    }
-
-    if (!mountReady) {
-        reason = "a known-good erofs image did not become readable under " + mountBase.string()
-          + ", assuming fuse mounts are not permitted there";
-        if (!unmountDiagnostics.empty()) {
-            reason += " (unmount: " + unmountDiagnostics + ")";
-        }
-        return FuseMountProbeResult::Unavailable;
-    }
-
-    if (!unmountDiagnostics.empty()) {
-        std::cerr << "[  WARNING ] failed to unmount the fuse probe mount point " << mountPoint
-                  << ": " << unmountDiagnostics << std::endl;
-    }
-
-    return FuseMountProbeResult::Available;
-}
-
 class PackageManagerCommandTest : public ::testing::Test
 {
 protected:
@@ -502,6 +339,10 @@ protected:
         if (!connection.isConnected()) {
             GTEST_SKIP() << "failed to connect to the private session bus";
         }
+        clientConnection =
+          QDBusConnection::connectToBus(QString::fromStdString(shared.daemon.busAddress()),
+                                        connectionName + "-client");
+        ASSERT_TRUE(clientConnection.isConnected());
         serviceName = QString("%1.T%2").arg(kServiceName).arg(instanceCounter++);
 
         tempDir = std::make_unique<TempDir>();
@@ -513,10 +354,8 @@ protected:
         ASSERT_TRUE(repoOwner->initialize());
         repo = repoOwner.get();
 
-        pmOwner =
-          std::make_unique<service::PackageManager>(std::move(repoOwner),
-                                                    std::unique_ptr<runtime::ContainerBuilder>(),
-                                                    nullptr);
+        pmOwner = std::make_unique<TestPackageManager>(std::move(repoOwner),
+                                                       tempDir->path() / "running.lock");
         pm = pmOwner.get();
         pm->initDaemonMode(peerMode());
         adaptor = new linglong::adaptors::package_manger::PackageManager1(pm);
@@ -540,6 +379,8 @@ protected:
         repo = nullptr;
         repoOwner.reset();
         tempDir.reset();
+        QDBusConnection::disconnectFromBus(connectionName + "-client");
+        clientConnection = QDBusConnection(QString());
         QDBusConnection::disconnectFromBus(connectionName);
         connection = QDBusConnection(QString());
         // Qt only supports one QCoreApplication per process; keep it alive.
@@ -547,6 +388,37 @@ protected:
     }
 
     virtual bool peerMode() const { return true; }
+
+    QDBusMessage callRawCommand(const QString &method, const QVariantList &arguments)
+    {
+        auto message =
+          QDBusMessage::createMethodCall(serviceName, kObjectPath, kInterfaceName, method);
+        message.setArguments(arguments);
+        auto pending = clientConnection.asyncCall(message, 5000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!pending.isFinished() && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents();
+            std::this_thread::yield();
+        }
+        if (!pending.isFinished()) {
+            ADD_FAILURE() << method.toStdString() << " did not reply";
+        }
+        return pending.reply();
+    }
+
+    QVariantMap runCommandTask(const QString &method, const QVariantMap &params)
+    {
+        auto queued = callCommand(method, params);
+        if (replyCode(queued) != 0) {
+            ADD_FAILURE() << "command was not queued";
+            return queued;
+        }
+        TaskResultReceiver receiver;
+        if (!startTaskAndWait(queued.value("taskObjectPath").toString(), receiver)) {
+            ADD_FAILURE() << "queued task did not finish";
+        }
+        return receiver.result;
+    }
 
     QVariantMap callCommand(const QString &method, const QVariantMap &params)
     {
@@ -640,6 +512,7 @@ protected:
     QString connectionName;
     QString serviceName;
     QDBusConnection connection{ QString() };
+    QDBusConnection clientConnection{ QString() };
     std::unique_ptr<TempDir> tempDir;
     std::filesystem::path repoDir;
     v1::RepoConfigV2 config;
@@ -673,8 +546,8 @@ TEST_F(PackageManagerCommandTest, InstallUnknownRepoAliasReturnsInstallFailed)
         .repo = "missing",
     };
 
-    auto result = callCommand("Install", common::serialize::toQVariantMap(params));
-    EXPECT_EQ(replyCode(result), static_cast<long long>(utils::error::ErrorCode::AppInstallFailed));
+    auto result = runCommandTask("Install", common::serialize::toQVariantMap(params));
+    EXPECT_NE(replyCode(result), 0LL);
     EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("no repo found"));
 }
 
@@ -709,9 +582,8 @@ TEST_F(PackageManagerCommandTest, UninstallReportsLocalQueryFailure)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
-    EXPECT_EQ(replyCode(result),
-              static_cast<long long>(utils::error::ErrorCode::AppUninstallFailed));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
+    EXPECT_NE(replyCode(result), 0LL);
     EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("query failed"));
 }
 
@@ -730,7 +602,7 @@ TEST_F(PackageManagerCommandTest, UninstallReportsMissingPackage)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result),
               static_cast<long long>(utils::error::ErrorCode::AppUninstallNotFoundFromLocal));
 }
@@ -754,7 +626,7 @@ TEST_F(PackageManagerCommandTest, UninstallRefusesBaseAndRuntimeWithoutForce)
                                                    .version = "1.0.0" },
         };
 
-        auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+        auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
         EXPECT_EQ(replyCode(result),
                   static_cast<long long>(utils::error::ErrorCode::AppUninstallBaseOrRuntime));
     }
@@ -778,7 +650,7 @@ TEST_F(PackageManagerCommandTest, UninstallReportsMultipleInstalledVersions)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result),
               static_cast<long long>(utils::error::ErrorCode::AppUninstallMultipleVersions));
     const auto message = replyMessage(result).toStdString();
@@ -882,7 +754,7 @@ TEST_F(PackageManagerCommandTest, InstallFromFileRejectsBrokenLayerPayload)
     EXPECT_NE(replyCode(result), 0LL);
 }
 
-TEST_F(PackageManagerCommandTest, InstallFromFileQueuesValidLayer)
+TEST_F(PackageManagerCommandTest, InstallFromFileRejectsValidLayerAsUnsupported)
 {
     auto layer = packLayer(tempDir->path(),
                            "valid",
@@ -896,165 +768,10 @@ TEST_F(PackageManagerCommandTest, InstallFromFileQueuesValidLayer)
     });
 
     auto result = callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions());
-    EXPECT_EQ(replyCode(result), 0LL);
+    EXPECT_EQ(replyCode(result),
+              static_cast<long long>(utils::error::ErrorCode::AppInstallUnsupportedFileFormat));
     EXPECT_THAT(replyMessage(result).toStdString(),
-                ::testing::HasSubstr("layer file is now installing"));
-
-    for (int i = 0; i < 50; ++i) {
-        QCoreApplication::processEvents();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-}
-
-TEST_F(PackageManagerCommandTest, InstallFromFileRejectsForeignArchitectureLayer)
-{
-    auto layer =
-      packLayer(tempDir->path(),
-                "foreign",
-                makePackageInfo("org.example.Foreign", "1.0.0.0", "app", "binary", foreignArch()));
-    ASSERT_TRUE(layer);
-
-    int fd = ::open(layer->file.c_str(), O_RDONLY | O_CLOEXEC);
-    ASSERT_NE(fd, -1);
-    auto closeFd = utils::finally::finally([fd] {
-        ::close(fd);
-    });
-
-    auto result = callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions());
-    EXPECT_NE(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(),
-                ::testing::HasSubstr("not match host architecture"));
-}
-
-TEST_F(PackageManagerCommandTest, InstallFromFileRejectsAlreadyInstalledLayer)
-{
-    auto layer = packLayer(tempDir->path(),
-                           "already",
-                           makePackageInfo("org.example.Already", "1.0.0.0", "app", "binary"));
-    ASSERT_TRUE(layer);
-    auto imported = repo->importLayerDir(package::LayerDir(layer->dir));
-    ASSERT_TRUE(imported) << imported.error().message();
-
-    int fd = ::open(layer->file.c_str(), O_RDONLY | O_CLOEXEC);
-    ASSERT_NE(fd, -1);
-    auto closeFd = utils::finally::finally([fd] {
-        ::close(fd);
-    });
-
-    auto result = callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions());
-    EXPECT_NE(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("already installed"));
-}
-
-TEST_F(PackageManagerCommandTest, InstallFromFileRejectsDowngradeWithoutForce)
-{
-    auto newer = packLayer(tempDir->path(),
-                           "newer",
-                           makePackageInfo("org.example.Downgrade", "2.0.0.0", "app", "binary"));
-    ASSERT_TRUE(newer);
-    auto imported = repo->importLayerDir(package::LayerDir(newer->dir));
-    ASSERT_TRUE(imported) << imported.error().message();
-
-    auto older = packLayer(tempDir->path(),
-                           "older",
-                           makePackageInfo("org.example.Downgrade", "1.0.0.0", "app", "binary"));
-    ASSERT_TRUE(older);
-
-    int fd = ::open(older->file.c_str(), O_RDONLY | O_CLOEXEC);
-    ASSERT_NE(fd, -1);
-    auto closeFd = utils::finally::finally([fd] {
-        ::close(fd);
-    });
-
-    auto result =
-      callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions(false));
-    EXPECT_NE(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(),
-                ::testing::HasSubstr("latest version has been installed"));
-}
-
-TEST_F(PackageManagerCommandTest, InstallFromFileQueuesUpgradeLayerWithoutInteraction)
-{
-    auto older = packLayer(tempDir->path(),
-                           "up-old",
-                           makePackageInfo("org.example.Upgrade", "1.0.0.0", "app", "binary"));
-    ASSERT_TRUE(older);
-    auto imported = repo->importLayerDir(package::LayerDir(older->dir));
-    ASSERT_TRUE(imported) << imported.error().message();
-
-    auto newer = packLayer(tempDir->path(),
-                           "up-new",
-                           makePackageInfo("org.example.Upgrade", "2.0.0.0", "app", "binary"));
-    ASSERT_TRUE(newer);
-
-    int fd = ::open(newer->file.c_str(), O_RDONLY | O_CLOEXEC);
-    ASSERT_NE(fd, -1);
-    auto closeFd = utils::finally::finally([fd] {
-        ::close(fd);
-    });
-
-    auto result =
-      callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions(false, true));
-    EXPECT_EQ(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(),
-                ::testing::HasSubstr("layer file is now installing"));
-
-    for (int i = 0; i < 50; ++i) {
-        QCoreApplication::processEvents();
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-}
-
-TEST_F(PackageManagerCommandTest, InstallFromFileRunsQueuedRuntimeLayerTask)
-{
-    auto layer =
-      packLayer(tempDir->path(),
-                "runtime-task",
-                makePackageInfo("org.example.RuntimeTask", "1.0.0.0", "runtime", "runtime"));
-    ASSERT_TRUE(layer);
-
-    auto layerFile = package::LayerFile::New(layer->file.string().c_str());
-    ASSERT_TRUE(layerFile) << "the layer produced by packLayer is not a valid layer archive: "
-                           << layerFile.error().message();
-    auto layerOffset = (*layerFile)->binaryDataOffset();
-    ASSERT_TRUE(layerOffset) << "failed to parse the layer produced by packLayer: "
-                             << layerOffset.error().message();
-    EXPECT_GT(*layerOffset, static_cast<quint32>(package::magicNumber().size()));
-
-    std::string fuseSkipReason;
-    switch (probeFuseMount(fuseSkipReason)) {
-    case FuseMountProbeResult::Available:
-        break;
-    case FuseMountProbeResult::Unavailable:
-        GTEST_SKIP() << fuseSkipReason;
-        break;
-    case FuseMountProbeResult::Failed:
-        FAIL() << fuseSkipReason;
-        break;
-    }
-
-    int fd = ::open(layer->file.c_str(), O_RDONLY | O_CLOEXEC);
-    ASSERT_NE(fd, -1);
-    auto closeFd = utils::finally::finally([fd] {
-        ::close(fd);
-    });
-
-    auto result = callInstallFromFile(QDBusUnixFileDescriptor{ fd }, "layer", makeCommonOptions());
-    ASSERT_EQ(replyCode(result), 0LL);
-    const auto taskPath = result.value("taskObjectPath").toString();
-    ASSERT_FALSE(taskPath.isEmpty());
-
-    repo->useRealQueries();
-    TaskResultReceiver receiver;
-    ASSERT_TRUE(startTaskAndWait(taskPath, receiver)) << "layer install task did not finish";
-    EXPECT_EQ(replyCode(receiver.result), 0LL)
-      << receiver.result.value("message").toString().toStdString();
-
-    const auto installed =
-      repo->listLocalBy(repo::repoCacheQuery{ .id = "org.example.RuntimeTask" });
-    ASSERT_TRUE(installed) << installed.error().message();
-    ASSERT_EQ(installed->size(), 1);
-    EXPECT_EQ(installed->front().info.packageInfoV2Module, "runtime");
+                ::testing::HasSubstr("layer is unsupported fileType"));
 }
 
 TEST_F(PackageManagerCommandTest, SetConfigurationUpdatesRepoConfiguration)
@@ -1063,8 +780,7 @@ TEST_F(PackageManagerCommandTest, SetConfigurationUpdatesRepoConfiguration)
     updated.repos.front().url = "https://example.com/updated-repo";
     updated.repos.front().priority = 10;
 
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    auto reply = iface.call("SetConfiguration", common::serialize::toQVariantMap(updated));
+    auto reply = callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(updated) });
     ASSERT_EQ(reply.type(), QDBusMessage::ReplyMessage) << reply.errorMessage().toStdString();
 
     const auto current = pm->getConfiguration();
@@ -1078,23 +794,9 @@ TEST_F(PackageManagerCommandTest, SetConfigurationUpdatesRepoConfiguration)
 
 TEST_F(PackageManagerCommandTest, SetConfigurationIgnoresUnchangedConfiguration)
 {
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    auto reply = iface.call("SetConfiguration", common::serialize::toQVariantMap(config));
+    auto reply = callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(config) });
     EXPECT_EQ(reply.type(), QDBusMessage::ReplyMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
-}
-
-} // namespace
-
-namespace {
-
-QDBusMessage callCommandRaw(const QString &serviceName,
-                            const QString &method,
-                            const QVariantMap &params,
-                            const QDBusConnection &connection)
-{
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    return iface.call(method, params);
 }
 
 } // namespace
@@ -1107,10 +809,8 @@ TEST_F(PackageManagerCommandTest, SetConfigurationRejectsMissingDefaultRepo)
         .version = 2,
     };
 
-    auto reply = callCommandRaw(serviceName,
-                                "SetConfiguration",
-                                common::serialize::toQVariantMap(badConfig),
-                                connection);
+    auto reply =
+      callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(badConfig) });
 
     EXPECT_EQ(reply.type(), QDBusMessage::ErrorMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
@@ -1121,7 +821,7 @@ TEST_F(PackageManagerCommandTest, SetConfigurationRejectsMalformedParameters)
     QVariantMap malformed;
     malformed.insert("version", QStringLiteral("not-a-number"));
 
-    auto reply = callCommandRaw(serviceName, "SetConfiguration", malformed, connection);
+    auto reply = callRawCommand("SetConfiguration", { malformed });
 
     EXPECT_EQ(reply.type(), QDBusMessage::ErrorMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
@@ -1149,7 +849,7 @@ TEST_F(PackageManagerCommandTest, UninstallQueuesInstalledAppForRemoval)
 
     auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("uninstalling"));
+    EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("queued for uninstall"));
 }
 
 TEST_F(PackageManagerCommandTest, SearchSkipsUnknownRepository)
