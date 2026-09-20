@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2025 UnionTech Software Technology Co., Ltd.
+ * SPDX-FileCopyrightText: 2025 - 2026 UnionTech Software Technology Co., Ltd.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -44,6 +44,20 @@ const utils::error::Result<PackageWithRepo> RemotePackages::getLatestPackage() c
     }
 
     return *latest;
+}
+
+std::optional<Repo> RemotePackages::getReferenceRepo(const package::Reference &ref) const
+{
+    for (const auto &packages : repoPackages) {
+        for (const auto &package : packages.second) {
+            if (package.id == ref.id && package.channel == ref.channel
+                && package.version == ref.version.toString()
+                && package.arch[0] == ref.arch.toString()) {
+                return packages.first;
+            }
+        }
+    }
+    return std::nullopt;
 }
 
 std::vector<std::string> RemotePackages::getReferenceModules(const package::Reference &ref) const

@@ -37,12 +37,7 @@ class DummyRepo : public linglong::repo::OSTreeRepo
 {
 public:
     DummyRepo(const fs::path &path)
-        : linglong::repo::OSTreeRepo(path,
-                                     linglong::api::types::v1::RepoConfigV2{
-                                       .defaultRepo = "",
-                                       .repos = {},
-                                       .version = 2,
-                                     })
+        : linglong::repo::OSTreeRepo(path)
     {
     }
 };

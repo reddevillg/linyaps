@@ -4,15 +4,12 @@
 
 #pragma once
 
-#include "linglong/api/types/v1/InteractionMessageType.hpp"
-#include "linglong/api/types/v1/PackageManager1RequestInteractionAdditionalMessage.hpp"
 #include "linglong/api/types/v1/UabLayer.hpp"
 #include "linglong/package/uab_file.h"
 #include "linglong/package_manager/action.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/repo/ostree_repo.h"
-#include "linglong/utils/transaction.h"
 
 #include <optional>
 #include <vector>
@@ -27,13 +24,8 @@ public:
                                                          repo::OSTreeRepo &repo,
                                                          api::types::v1::CommonOptions options);
 
-    using CheckedLayers = std::pair<std::vector<linglong::api::types::v1::UabLayer>,
-                                    std::vector<linglong::api::types::v1::UabLayer>>;
-    static utils::error::Result<CheckedLayers> checkDistributionModeUABLayers(
-      repo::OSTreeRepo &repo, const std::vector<linglong::api::types::v1::UabLayer> &layers);
-    static utils::error::Result<void> checkUABLayersConstrain(
-      repo::OSTreeRepo &repo, const std::vector<api::types::v1::UabLayer> &layers);
-    static bool extraModuleOnly(const std::vector<api::types::v1::UabLayer> &layers);
+    static utils::error::Result<void>
+    checkDistributionModeUABLayers(const std::vector<linglong::api::types::v1::UabLayer> &layers);
 
     virtual ~UabInstallationAction();
 
@@ -46,6 +38,8 @@ protected:
     virtual utils::error::Result<void> postInstall(PackageTask &task);
 
 private:
+    friend class UabInstallationTest;
+
     UabInstallationAction(int uabFD,
                           PackageManager &pm,
                           repo::OSTreeRepo &repo,
@@ -53,15 +47,19 @@ private:
 
     utils::error::Result<void> installDistributionModeUAB(PackageTask &task);
     utils::error::Result<void> prepareUAB();
+    utils::error::Result<void> prepareInstall(PackageTask &task,
+                                              const std::vector<api::types::v1::UabLayer> &layers);
     utils::error::Result<void> loadUABFile(const std::filesystem::path &path);
-    utils::error::Result<void> installUabLayer(const std::vector<api::types::v1::UabLayer> &layers);
+    utils::error::Result<void> installUabLayer(Task &task,
+                                               const std::vector<api::types::v1::UabLayer> &layers);
 
     int fd;
-    ActionOperation operation;
-    bool installingExtraModulesOnly{ false };
-    CheckedLayers checkedLayers;
+    std::optional<package::Reference> targetRef;
+    repo::LayerView targetView;
+    bool isApp{ false };
+    std::vector<RefToInstall> dependencies;
+    std::vector<api::types::v1::UabLayer> uabLayers;
     std::unique_ptr<package::UABFile> uabFile;
-    utils::Transaction transaction;
     std::filesystem::path uabMountPoint;
 };
 

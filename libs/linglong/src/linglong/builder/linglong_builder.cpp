@@ -131,7 +131,7 @@ utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &ref
     LINGLONG_TRACE("pull " + ref.toString());
 
     if (repo.getLayerDir(ref, module)) {
-        return LINGLONG_OK;
+        return repo.activateReference(ref, std::nullopt, {}, false);
     }
 
     service::PackageTask tmpTask({});
@@ -160,12 +160,13 @@ utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &ref
                      [&tmpTask]() {
                          tmpTask.Cancel();
                      });
-    auto res = repo.pull(tmpTask, refRepo, module);
+    repo::LayerView view;
+    auto res = repo.prepareModules(tmpTask, refRepo.reference, { module }, refRepo.repo, &view);
     if (!res) {
         return LINGLONG_ERR(res);
     }
 
-    return LINGLONG_OK;
+    return repo.activateReference(ref, std::nullopt, view, false);
 }
 
 utils::error::Result<DependencyReference>
@@ -434,11 +435,10 @@ utils::error::Result<void> cmdRemoveApp(repo::OSTreeRepo &repo,
             continue;
         }
         auto modules = repo.getModuleList(*r);
-        for (const auto &module : modules) {
-            auto v = repo.remove(*r, module);
+        if (!modules.empty()) {
+            auto v = repo.remove(*r, modules, repo::RemoveMode::Immediate);
             if (!v.has_value()) {
                 std::cerr << ref << ": " << v.error().message() << std::endl;
-                continue;
             }
         }
     }
@@ -447,10 +447,6 @@ utils::error::Result<void> cmdRemoveApp(repo::OSTreeRepo &repo,
         if (!v.has_value()) {
             std::cerr << v.error().message();
         }
-    }
-    auto v = repo.mergeModules();
-    if (!v.has_value()) {
-        std::cerr << v.error().message();
     }
     return LINGLONG_OK;
 }
@@ -851,11 +847,6 @@ utils::error::Result<void> Builder::buildStagePullDependency() noexcept
                           runtimeRef->toString(),
                           runtimeBase->toString()));
         }
-    }
-
-    auto merged = repo.mergeModules();
-    if (!merged) {
-        return LINGLONG_ERR("failed to merge modules", merged);
     }
 
     auto finished = finishProjectLockDependencies(*plan, *baseRef, runtimeRef);
@@ -1724,14 +1715,7 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                                                       .libs = project.package.libs };
     }
 
-    // 从本地仓库清理旧的ref
-    auto existsModules = this->repo.getModuleList(*projectRef);
-    for (const auto &module : existsModules) {
-        auto result = this->repo.remove(*projectRef, module);
-        if (!result) {
-            LogD("remove {} {}", projectRef->toString(), result.error().message());
-        }
-    }
+    std::vector<repo::OSTreeRepo::LayerImport> sources;
     // 推送新的ref到本地仓库
     printMessage("[Commit Contents]");
     printMessage(QString("%1%2%3%4")
@@ -1771,10 +1755,28 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                             .arg("committing")
                             .toStdString(),
                           2);
-        auto localLayer = this->repo.importLayerDir(moduleOutput);
-        if (!localLayer) {
-            return LINGLONG_ERR(localLayer);
-        }
+        sources.push_back({ moduleOutput, {} });
+    }
+    repo::LayerView view;
+    auto prepared = repo.importLayerDirs(sources, &view);
+    if (!prepared) {
+        return LINGLONG_ERR(prepared);
+    }
+    // A complete build replaces the package's module set; directory import can still add modules.
+    view.erase(std::remove_if(view.begin(),
+                              view.end(),
+                              [&](const auto &item) {
+                                  return std::find(packageModules.begin(),
+                                                   packageModules.end(),
+                                                   item.info.packageInfoV2Module)
+                                    == packageModules.end();
+                              }),
+               view.end());
+    auto activated = repo.activateReference(*projectRef, std::nullopt, view, false);
+    if (!activated) {
+        return LINGLONG_ERR(activated);
+    }
+    for (const auto &module : std::as_const(packageModules)) {
         printReplacedText(QString("%1%2%3%4")
                             .arg(info.id.c_str(), appIDPrintWidth) // NOLINT
                             .arg(info.version.c_str(), -15)        // NOLINT
@@ -1783,11 +1785,6 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                             .toStdString(),
                           2);
     }
-    auto mergeRet = this->repo.mergeModules();
-    if (!mergeRet) {
-        return mergeRet;
-    }
-
     return LINGLONG_OK;
 }
 
@@ -2242,11 +2239,16 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
         if (!info) {
             return LINGLONG_ERR(info);
         }
-        auto result = ostree.importLayerDir(layerDir);
+        repo::LayerView view;
+        auto result = ostree.importLayerDir(layerDir, {}, &view);
         if (!result) {
             return LINGLONG_ERR(result);
         }
-        return LINGLONG_OK;
+        auto ref = package::Reference::fromPackageInfo(*info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        return ostree.activateReference(*ref, std::nullopt, view, false);
     }
     auto layerFile = package::LayerFile::New(path.c_str());
     if (!layerFile) {
@@ -2260,12 +2262,21 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
         return LINGLONG_ERR(layerDir);
     }
 
-    auto result = ostree.importLayerDir(*layerDir);
+    auto info = layerDir->info();
+    if (!info) {
+        return LINGLONG_ERR(info);
+    }
+    auto ref = package::Reference::fromPackageInfo(*info);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
+    }
+    repo::LayerView view;
+    auto result = ostree.importLayerDir(*layerDir, {}, &view);
     if (!result) {
         return LINGLONG_ERR(result);
     }
 
-    return LINGLONG_OK;
+    return ostree.activateReference(*ref, std::nullopt, view, false);
 }
 
 utils::error::Result<void> Builder::run(std::vector<std::string> modules,
@@ -2294,6 +2305,7 @@ utils::error::Result<void> Builder::run(std::vector<std::string> modules,
     runtime::RunContext runContext(this->repo);
     linglong::runtime::ResolveOptions opts;
     opts.depsExcludeDev = !debug;
+    opts.allowTemporaryMerge = true;
     opts.appModules = std::move(modules);
     if (!extensions.empty()) {
         opts.extensionRefs = extensions;

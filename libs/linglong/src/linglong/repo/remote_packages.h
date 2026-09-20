@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2025 UnionTech Software Technology Co., Ltd.
+ * SPDX-FileCopyrightText: 2025 - 2026 UnionTech Software Technology Co., Ltd.
  *
  * SPDX-License-Identifier: LGPL-3.0-or-later
  */
@@ -12,6 +12,7 @@
 #include "linglong/utils/error/error.h"
 
 #include <list>
+#include <optional>
 
 namespace linglong::repo {
 
@@ -36,6 +37,7 @@ public:
     bool empty() const { return repoPackages.empty(); }
 
     const utils::error::Result<PackageWithRepo> getLatestPackage() const;
+    std::optional<Repo> getReferenceRepo(const package::Reference &ref) const;
     std::vector<std::string> getReferenceModules(const package::Reference &ref) const;
 
 private:

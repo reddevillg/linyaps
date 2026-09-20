@@ -7,6 +7,9 @@
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
+#include <algorithm>
+#include <set>
+
 #include <unistd.h>
 
 namespace linglong::service {
@@ -18,66 +21,37 @@ std::shared_ptr<UabInstallationAction> UabInstallationAction::create(
     return std::shared_ptr<UabInstallationAction>(p);
 }
 
-UabInstallationAction::CheckedLayers
-splitUABLayers(std::vector<linglong::api::types::v1::UabLayer> layers)
-{
-    auto it =
-      std::partition(layers.begin(), layers.end(), [](const api::types::v1::UabLayer &layer) {
-          return layer.info.kind == "app";
-      });
-    std::vector<api::types::v1::UabLayer> otherLayers{ it, layers.end() };
-    layers.erase(it, layers.end());
-
-    return std::make_pair(std::move(layers), std::move(otherLayers));
-}
-
 // distribution mode includes one or more module layers from a single package
-utils::error::Result<UabInstallationAction::CheckedLayers>
-UabInstallationAction::checkDistributionModeUABLayers(
-  repo::OSTreeRepo &repo, const std::vector<linglong::api::types::v1::UabLayer> &layers)
+utils::error::Result<void> UabInstallationAction::checkDistributionModeUABLayers(
+  const std::vector<linglong::api::types::v1::UabLayer> &layers)
 {
     LINGLONG_TRACE("check distribution mode uab layers");
 
-    auto splitLayers = splitUABLayers(layers);
-    const auto &appLayers = splitLayers.first;
-    const auto &otherLayers = splitLayers.second;
-
-    if (appLayers.empty() && otherLayers.empty()) {
+    if (layers.empty()) {
         return LINGLONG_ERR("no layers found");
     }
 
-    if (!appLayers.empty() && !otherLayers.empty()) {
+    const bool isApp = layers.front().info.kind == "app";
+    if (std::any_of(layers.begin(), layers.end(), [isApp](const auto &layer) {
+            return (layer.info.kind == "app") != isApp;
+        })) {
         return LINGLONG_ERR("layers from multiple packages found");
     }
 
-    if (auto res = checkUABLayersConstrain(repo, appLayers); !res) {
-        return LINGLONG_ERR(res);
-    }
-    if (auto res = checkUABLayersConstrain(repo, otherLayers); !res) {
-        return LINGLONG_ERR(res);
-    }
-
-    return splitLayers;
-}
-
-utils::error::Result<void> UabInstallationAction::checkUABLayersConstrain(
-  repo::OSTreeRepo &repo, const std::vector<linglong::api::types::v1::UabLayer> &layers)
-{
-    LINGLONG_TRACE("check uab layers constrain");
-
-    if (layers.empty()) {
-        return LINGLONG_OK;
-    }
-
     const auto &front = layers.front().info;
+    std::set<std::string> modules;
+    bool hasPrimary = false;
     for (const auto &layer : layers) {
-        auto arch = package::Architecture::parse(layer.info.arch[0]);
+        if (layer.info.arch.empty()) {
+            return LINGLONG_ERR("missing architecture in UAB layer");
+        }
+        auto arch = package::Architecture::parse(layer.info.arch.front());
         if (!arch) {
             return LINGLONG_ERR(arch);
         }
         if (*arch != package::Architecture::currentCPUArchitecture()) {
             return LINGLONG_ERR(
-              fmt::format("uab arch: {} not match host architecture", layer.info.arch[0]));
+              fmt::format("uab arch: {} not match host architecture", layer.info.arch.front()));
         }
 
         if (layer.info.id != front.id) {
@@ -87,38 +61,24 @@ utils::error::Result<void> UabInstallationAction::checkUABLayersConstrain(
         if (layer.info.version != front.version) {
             return LINGLONG_ERR("modules have different version");
         }
-    }
 
-    if (extraModuleOnly(layers)) {
-        auto fuzzyRef =
-          package::FuzzyReference::create(front.channel, front.id, front.version, std::nullopt);
-        if (!fuzzyRef) {
-            return LINGLONG_ERR(fuzzyRef);
+        if (layer.info.channel != front.channel) {
+            return LINGLONG_ERR("modules have different channel");
         }
 
-        auto localRef = repo.clearReferenceLocal(*fuzzyRef);
-
-        auto version = package::Version::parse(front.version);
-        if (!version) {
-            return LINGLONG_ERR(version);
+        const auto &module = layer.info.packageInfoV2Module;
+        if (!modules.insert(module).second) {
+            return LINGLONG_ERR(fmt::format("duplicate module in UAB: {}", module));
         }
-        if (!localRef || localRef->version != version) {
-            return LINGLONG_ERR("no matched binary module found");
+        if (module == "binary" || module == "runtime") {
+            if (hasPrimary) {
+                return LINGLONG_ERR("UAB contains more than one main module");
+            }
+            hasPrimary = true;
         }
     }
 
     return LINGLONG_OK;
-}
-
-bool UabInstallationAction::extraModuleOnly(const std::vector<api::types::v1::UabLayer> &layers)
-{
-    for (const auto &layer : layers) {
-        const auto &module = layer.info.packageInfoV2Module;
-        if (module == "binary" || module == "runtime") {
-            return false;
-        }
-    }
-    return true;
 }
 
 UabInstallationAction::UabInstallationAction(int uabFD,
@@ -171,11 +131,12 @@ utils::error::Result<void> UabInstallationAction::loadUABFile(const std::filesys
         return LINGLONG_ERR("executable UAB installation is not supported");
     }
 
-    auto layersRet = checkDistributionModeUABLayers(repo, metaInfo.layers);
-    if (!layersRet) {
-        return LINGLONG_ERR(layersRet);
+    auto checked = checkDistributionModeUABLayers(metaInfo.layers);
+    if (!checked) {
+        return LINGLONG_ERR(checked);
     }
-    checkedLayers = std::move(layersRet).value();
+
+    uabLayers = metaInfo.layers;
 
     this->uabFile = std::move(uabFile);
 
@@ -243,47 +204,119 @@ utils::error::Result<void> UabInstallationAction::preInstall(PackageTask &task)
 
     task.updateState(linglong::api::types::v1::State::Processing, "installing uab");
 
-    const auto &toCheck = checkedLayers.first.empty() ? checkedLayers.second : checkedLayers.first;
-    installingExtraModulesOnly = extraModuleOnly(toCheck);
-    auto operation = getActionOperation(toCheck.front().info, installingExtraModulesOnly);
-    if (!operation) {
-        return LINGLONG_ERR(operation);
-    }
-
     task.updateProgress(5);
 
-    if (operation->operation == ActionOperation::Overwrite) {
-        return LINGLONG_ERR("package already installed",
-                            utils::error::ErrorCode::AppInstallAlreadyInstalled);
+    return prepareInstall(task, uabLayers);
+}
+
+utils::error::Result<void> UabInstallationAction::prepareInstall(
+  PackageTask &task, const std::vector<api::types::v1::UabLayer> &layers)
+{
+    LINGLONG_TRACE("prepare uab installation policy");
+
+    auto ref = package::Reference::fromPackageInfo(layers.front().info);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
     }
 
-    if (operation->operation == ActionOperation::Downgrade && !options.force) {
-        return LINGLONG_ERR("latest version already installed",
-                            utils::error::ErrorCode::AppInstallNeedDowngrade);
-    }
+    targetRef = std::move(*ref);
+    dependencies.clear();
+    isApp = layers.front().info.kind == "app";
 
-    if (operation->operation == ActionOperation::Upgrade && !options.skipInteraction) {
-        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
-            .localRef = operation->oldRef->toString(),
-            .remoteRef = operation->newRef->reference.toString()
-        };
-        if (!task.requestInteraction(api::types::v1::InteractionMessageType::Upgrade,
-                                     additionalMessage)) {
-            task.Cancel();
-            return LINGLONG_ERR("action canceled");
+    const bool extraModulesOnly = std::none_of(layers.begin(), layers.end(), [](const auto &layer) {
+        const auto &module = layer.info.packageInfoV2Module;
+        return module == "binary" || module == "runtime";
+    });
+    auto primary = repo.getLayerItem(*targetRef);
+    bool overwrite = false;
+    if (!extraModulesOnly) {
+        if (primary && repo::isReady(*primary)) {
+            if (!options.force) {
+                return LINGLONG_ERR("package already installed; use --force to overwrite",
+                                    utils::error::ErrorCode::AppInstallAlreadyInstalled);
+            }
+            overwrite = true;
+        }
+    } else {
+        if (!primary || !repo::isReady(*primary)) {
+            return LINGLONG_ERR("no matched Ready main module found",
+                                utils::error::ErrorCode::AppInstallModuleRequireAppFirst);
+        }
+
+        for (const auto &layer : layers) {
+            if (layer.info.kind != primary->info.kind) {
+                return LINGLONG_ERR(fmt::format("UAB module {} has kind {}, but the installed "
+                                                "main module has kind {}",
+                                                layer.info.packageInfoV2Module,
+                                                layer.info.kind,
+                                                primary->info.kind));
+            }
+        }
+
+        if (isApp) {
+            auto policy = checkAppExtraModuleInstallPolicy(repo, *targetRef);
+            if (!policy) {
+                return LINGLONG_ERR(policy);
+            }
+        }
+
+        for (const auto &layer : layers) {
+            const auto &module = layer.info.packageInfoV2Module;
+            auto existing = repo.getLayerItem(*targetRef, module);
+            if (existing && repo::isReady(*existing)
+                && existing->info.packageInfoV2Module == module) {
+                if (!options.force) {
+                    return LINGLONG_ERR(
+                      fmt::format("module {} already installed; use --force to overwrite", module),
+                      utils::error::ErrorCode::AppInstallModuleAlreadyExists);
+                }
+                overwrite = true;
+                break;
+            }
         }
     }
 
-    this->operation = std::move(operation).value();
+    if (isApp) {
+        auto current = pm.findDefaultAppRef(*targetRef);
+        if (!current) {
+            return LINGLONG_ERR(current);
+        }
+
+        auto policy = checkAppInstallPolicy(task, *targetRef, *current, true);
+        if (!policy) {
+            return LINGLONG_ERR(policy);
+        }
+    }
+
+    if (overwrite) {
+        auto confirmed = confirmInstallChange(task,
+                                              api::types::v1::InteractionMessageType::Overwrite,
+                                              *targetRef,
+                                              *targetRef);
+        if (!confirmed) {
+            return LINGLONG_ERR(confirmed);
+        }
+    }
+
+    if (isApp) {
+        auto gathered = gatherAppDependencies(dependencies, layers.front().info);
+        if (!gathered) {
+            return LINGLONG_ERR(gathered);
+        }
+    }
 
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> UabInstallationAction::install([[maybe_unused]] PackageTask &task)
+utils::error::Result<void> UabInstallationAction::install(PackageTask &task)
 {
     LINGLONG_TRACE("uab installation install");
 
     task.updateProgress(10);
+
+    if (task.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
+    }
 
     auto ret = uabFile->unpack(uabMountPoint);
     if (!ret) {
@@ -299,52 +332,21 @@ utils::error::Result<void> UabInstallationAction::postInstall(PackageTask &task)
 {
     LINGLONG_TRACE("uab installation postInstall");
 
-    const auto &newRef = operation.newRef->reference;
-    const auto &oldRef = operation.oldRef;
+    const auto &newRef = *targetRef;
 
-    auto merged = repo.mergeModules();
-    if (!merged) {
-        LogE("merge modules failed: {}", merged.error());
-    }
-
-    if (operation.kind == "app") {
-        if (installingExtraModulesOnly) {
-            for (const auto &layer : checkedLayers.first) {
-                if (layer.info.kind != "app") {
-                    continue;
-                }
-                auto res = pm.applyApp(newRef, layer.info.packageInfoV2Module);
-                if (!res) {
-                    return LINGLONG_ERR(res);
-                }
-            }
-        } else {
-            auto res = oldRef ? pm.switchAppVersion(*oldRef, newRef, true) : pm.applyApp(newRef);
-            if (!res) {
-                return LINGLONG_ERR(res);
-            }
+    if (isApp) {
+        auto cleaned = pm.cleanupOtherAppVersions(newRef);
+        if (!cleaned) {
+            LogW("failed to find old versions of {}: {}", newRef.toString(), cleaned.error());
         }
-    }
 
-    auto ret = pm.executePostInstallHooks(newRef);
-
-    transaction.addRollBack([this, ref = newRef]() noexcept {
-        auto ret = pm.executePostUninstallHooks(ref);
-        if (!ret) {
-            LogE("failed to compensate post-install hooks for {}: {}", ref.toString(), ret.error());
-        }
-    });
-
-    if (!ret) {
-        LogW("failed to execute post-install hooks for {}: {}", newRef.toString(), ret.error());
-    }
-
-    transaction.commit();
-
-    if (operation.kind == "app" && operation.oldRef && !installingExtraModulesOnly) {
-        auto pruneRet = options.noAutoPrune.value_or(false) ? repo.prune() : pm.pruneUnused();
-        if (!pruneRet) {
-            LogE("failed to prune after installing {}: {}", newRef.toString(), pruneRet.error());
+        if (cleaned && *cleaned) {
+            auto pruneRet = options.noAutoPrune.value_or(false) ? repo.prune() : pm.pruneUnused();
+            if (!pruneRet) {
+                LogE("failed to prune after installing {}: {}",
+                     newRef.toString(),
+                     pruneRet.error());
+            }
         }
     }
 
@@ -353,12 +355,27 @@ utils::error::Result<void> UabInstallationAction::postInstall(PackageTask &task)
     return LINGLONG_OK;
 }
 
-utils::error::Result<void>
-UabInstallationAction::installUabLayer(const std::vector<api::types::v1::UabLayer> &layers)
+utils::error::Result<void> UabInstallationAction::installUabLayer(
+  Task &task, const std::vector<api::types::v1::UabLayer> &layers)
 {
     LINGLONG_TRACE("install uab layers from single package");
 
+    std::vector<std::pair<package::Reference, std::vector<repo::OSTreeRepo::LayerImport>>> groups;
+    std::vector<std::filesystem::path> overlays;
+    auto cleanup = utils::finally::finally([&overlays] {
+        for (const auto &dir : overlays) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            if (ec) {
+                LogW("failed to remove temporary directory {}", dir);
+            }
+        }
+    });
     for (const auto &layer : layers) {
+        auto ref = package::Reference::fromPackageInfo(layer.info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
         std::error_code ec;
         auto layerDirPath =
           uabMountPoint / "layers" / layer.info.id / layer.info.packageInfoV2Module;
@@ -372,41 +389,56 @@ UabInstallationAction::installUabLayer(const std::vector<api::types::v1::UabLaye
             return LINGLONG_ERR(msg);
         }
 
-        std::vector<std::filesystem::path> overlays;
-        auto signPath = uabFile->extractSignData(uabMountPoint.parent_path() / "sign-data");
-        if (!signPath) {
-            return LINGLONG_ERR(signPath);
+        package::LayerDir layerDir{ layerDirPath };
+        auto info = layerDir.info();
+        if (!info) {
+            return LINGLONG_ERR(info);
         }
-        if (!signPath->empty()) {
-            overlays.emplace_back(std::move(signPath).value());
-        }
-
-        auto ref = package::Reference::fromPackageInfo(layer.info);
-        if (!ref) {
-            return LINGLONG_ERR(ref);
+        if (info->kind != layer.info.kind
+            || info->packageInfoV2Module != layer.info.packageInfoV2Module) {
+            return LINGLONG_ERR("unpacked layer metadata does not match the UAB module");
         }
 
-        auto ret = this->repo.importLayerDir(package::LayerDir{ layerDirPath }, overlays);
-        if (!ret) {
-            return LINGLONG_ERR(ret);
-        }
-
-        this->repo.exportLayerSignData(*ret);
-
-        std::for_each(overlays.begin(), overlays.end(), [](const std::filesystem::path &dir) {
-            std::error_code ec;
-            if (std::filesystem::remove_all(dir, ec) == static_cast<std::uintmax_t>(-1) && ec) {
-                LogW("failed to remove temporary directory {}", dir);
+        if (groups.empty()) {
+            auto signPath = uabFile->extractSignData(uabMountPoint.parent_path() / "sign-data");
+            if (!signPath) {
+                return LINGLONG_ERR(signPath);
             }
+            if (!signPath->empty()) {
+                overlays.emplace_back(std::move(*signPath));
+            }
+        }
+        auto group = std::find_if(groups.begin(), groups.end(), [&](const auto &candidate) {
+            return candidate.first == *ref;
         });
+        if (group == groups.end()) {
+            groups.emplace_back(*ref, std::vector<repo::OSTreeRepo::LayerImport>{});
+            group = groups.end() - 1;
+        }
+        group->second.push_back({ std::move(layerDir), overlays });
+    }
+    for (const auto &[ref, sources] : groups) {
+        if (task.isTaskDone()) {
+            return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
+        }
 
-        transaction.addRollBack(
-          [this, ref = std::move(ref).value(), module = layer.info.packageInfoV2Module]() noexcept {
-              auto ret = this->repo.remove(ref, module);
-              if (!ret) {
-                  LogE("rollback importLayerDir failed: {}", ret.error());
-              }
-          });
+        repo::LayerView view;
+        auto result = pm.importLayers(ref, sources, &view);
+        if (!result) {
+            return LINGLONG_ERR(result);
+        }
+
+        if (ref == *targetRef) {
+            targetView = view;
+        }
+        if (ref != *targetRef) {
+            auto activated = pm.activateRef(ref, view);
+            if (!activated) {
+                return LINGLONG_ERR(activated);
+            }
+
+            runPostInstallHooks(ref);
+        }
     }
 
     return LINGLONG_OK;
@@ -416,29 +448,40 @@ utils::error::Result<void> UabInstallationAction::installDistributionModeUAB(Pac
 {
     LINGLONG_TRACE("install distribution mode uab");
 
-    if (!checkedLayers.first.empty()) {
-        const auto &appInfo = checkedLayers.first.front().info;
-        auto res = pm.installAppDepends(task, appInfo);
-        if (!res) {
-            return LINGLONG_ERR(res);
+    for (const auto &group : dependencies) {
+        auto installed = pm.installRef(task, group.ref, group.modules, group.remoteRepo);
+        if (!installed) {
+            return LINGLONG_ERR(installed);
         }
 
-        task.updateProgress(25);
+        runPostInstallHooks(group.ref);
+    }
 
-        res = installUabLayer(checkedLayers.first);
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
+    task.updateProgress(25);
+
+    if (task.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
+    }
+
+    auto imported = installUabLayer(task, uabLayers);
+    if (!imported) {
+        return LINGLONG_ERR(imported);
     }
 
     task.updateProgress(80);
 
-    if (!checkedLayers.second.empty()) {
-        auto res = installUabLayer(checkedLayers.second);
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
+    if (task.isTaskDone()) {
+        return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
     }
+
+    const auto &newRef = *targetRef;
+
+    auto activated = pm.activateRef(newRef, targetView);
+    if (!activated) {
+        return LINGLONG_ERR(activated);
+    }
+
+    runPostInstallHooks(newRef);
 
     return LINGLONG_OK;
 }

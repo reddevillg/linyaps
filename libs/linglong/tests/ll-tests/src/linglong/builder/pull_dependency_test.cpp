@@ -28,6 +28,8 @@
 
 using namespace linglong;
 using ::testing::_;
+using ::testing::ElementsAre;
+using ::testing::InSequence;
 using ::testing::Return;
 
 namespace {
@@ -38,7 +40,7 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(path, makeConfig())
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -67,20 +69,27 @@ public:
                 (override, const, noexcept));
 
     MOCK_METHOD(utils::error::Result<void>,
-                pull,
-                (service::Task & taskContext,
-                 const package::ReferenceWithRepo &refRepo,
-                 const std::string &module),
+                activateReference,
+                (const package::Reference &ref,
+                 const std::optional<package::Reference> &oldRef,
+                 const repo::LayerView &,
+                 bool),
                 (override, noexcept));
 
-    MOCK_METHOD(utils::error::Result<void>, mergeModules, (), (override, const, noexcept));
+    MOCK_METHOD(utils::error::Result<void>,
+                prepareModules,
+                (service::Task & taskContext,
+                 const package::Reference &refRepo,
+                 const std::vector<std::string> &modules,
+                 const std::optional<api::types::v1::Repo> &remoteRepo,
+                 repo::LayerView *),
+                (override, noexcept));
 
     MOCK_METHOD(std::vector<std::string>,
                 getModuleList,
                 (const package::Reference &ref),
                 (override, const, noexcept));
 
-private:
     static api::types::v1::RepoConfigV2 makeConfig()
     {
         api::types::v1::RepoConfigV2 config;
@@ -159,7 +168,15 @@ runtime::ContainerBuilder &containerBuilder()
 class PullDependencyTest : public ::testing::Test
 {
 protected:
-    void SetUp() override { m_repo = std::make_unique<MockRepo>(m_tmpDir.path()); }
+    void SetUp() override
+    {
+        m_repo = std::make_unique<MockRepo>(m_tmpDir.path());
+        EXPECT_CALL(*m_repo, activateReference(_, _, _, false))
+          .Times(testing::AnyNumber())
+          .WillRepeatedly([](auto &&...) {
+              return utils::error::Result<void>{};
+          });
+    }
 
     void TearDown() override { m_repo.reset(); }
 
@@ -182,7 +199,6 @@ protected:
         EXPECT_CALL(*m_repo, getLayerItem(reference, _)).Times(0);
         EXPECT_CALL(*m_repo, getModuleList(reference))
           .WillOnce(Return(std::vector<std::string>{ "binary" }));
-        EXPECT_CALL(*m_repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
     }
 
     TempDir m_tmpDir;
@@ -295,7 +311,7 @@ TEST_F(PullDependencyTest, FailedSharedLockUpdatePreservesOldLock)
           return LINGLONG_ERR("not installed for current architecture");
       });
     EXPECT_CALL(*m_repo, latestRemoteReference(_)).Times(0);
-    EXPECT_CALL(*m_repo, pull(_, _, _)).Times(0);
+    EXPECT_CALL(*m_repo, prepareModules(_, _, _, _, testing::_)).Times(0);
 
     auto result = builder.processProjectLock(builder::ProjectLockMode::Update);
     ASSERT_FALSE(result);
@@ -462,7 +478,8 @@ TEST_F(PullDependencyTest, useRemoteTrue_falls_back_to_local_when_remote_pull_fa
       .WillOnce(Return(refWithRepo(std::move(*remoteRef))));
 
     EXPECT_CALL(*m_repo, getLayerDir(_, "binary")).WillOnce(Return(LINGLONG_ERR("not found")));
-    EXPECT_CALL(*m_repo, pull(_, _, "binary")).WillOnce(Return(LINGLONG_ERR("not found")));
+    EXPECT_CALL(*m_repo, prepareModules(_, _, ElementsAre("binary"), _, testing::_))
+      .WillOnce(Return(LINGLONG_ERR("not found")));
 
     auto result = builder::detail::pullDependency("org.example.test", *m_repo, "binary");
     ASSERT_TRUE(result.has_value()) << result.error().message();
@@ -584,11 +601,14 @@ TEST_F(PullDependencyTest, pullResolvedRef_not_cached_triggers_pull)
     ASSERT_TRUE(ref.has_value()) << ref.error().message();
 
     EXPECT_CALL(*m_repo, getLayerDir(_, _)).WillOnce(Return(LINGLONG_ERR("not found")));
-    EXPECT_CALL(*m_repo, pull(_, _, _))
+    EXPECT_CALL(*m_repo, prepareModules(_, _, _, _, testing::_))
       .WillOnce([](service::Task &,
-                   const package::ReferenceWithRepo &refRepo,
-                   const std::string &) -> utils::error::Result<void> {
-          EXPECT_EQ(refRepo.repo.name, "custom");
+                   const package::Reference &,
+                   const std::vector<std::string> &,
+                   const std::optional<api::types::v1::Repo> &remoteRepo,
+                   repo::LayerView *) -> utils::error::Result<void> {
+          EXPECT_THAT(remoteRepo,
+                      testing::Optional(testing::Field(&api::types::v1::Repo::name, "custom")));
           return {};
       });
 

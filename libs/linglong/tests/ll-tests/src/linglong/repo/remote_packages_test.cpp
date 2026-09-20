@@ -86,6 +86,39 @@ TEST(RemotePackagesTest, GetLatestPackageAcrossMultipleReposPicksGlobalMax)
     EXPECT_EQ(result->second.get().version, "3.0.0");
 }
 
+TEST(RemotePackagesTest, GetReferenceRepoUsesTheExactReferenceInsteadOfTheLatestVersion)
+{
+    repo::RemotePackages packages;
+    packages.addPackages(v1::Repo{ .name = "stable" },
+                         { makePkgInfo("org.example", "1.0.0", "binary"),
+                           makePkgInfo("org.example", "1.0.0", "develop") });
+    packages.addPackages(v1::Repo{ .name = "edge" },
+                         { makePkgInfo("org.example", "1.0.0.1", "binary"),
+                           makePkgInfo("org.example", "1.0.0.1", "develop") });
+    auto ref = package::Reference::parse("main:org.example/1.0.0/x86_64");
+    ASSERT_TRUE(ref);
+
+    auto result = packages.getReferenceRepo(*ref);
+
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->name, "stable");
+}
+
+TEST(RemotePackagesTest, GetReferenceRepoReturnsEmptyWithoutAnExactMatch)
+{
+    repo::RemotePackages packages;
+    packages.addPackages(v1::Repo{ .name = "stable" }, { makePkgInfo("org.example", "1.0.0") });
+    for (const auto *requested : { "main:other.app/1.0.0/x86_64",
+                                   "other:org.example/1.0.0/x86_64",
+                                   "main:org.example/1.0.0.1/x86_64",
+                                   "main:org.example/1.0.0/arm64" }) {
+        SCOPED_TRACE(requested);
+        auto ref = package::Reference::parse(requested);
+        ASSERT_TRUE(ref);
+        EXPECT_FALSE(packages.getReferenceRepo(*ref));
+    }
+}
+
 TEST(RemotePackagesTest, GetReferenceModulesReturnsMatchingModules)
 {
     repo::RemotePackages packages;

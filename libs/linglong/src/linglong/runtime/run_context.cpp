@@ -111,17 +111,22 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
 {
     LINGLONG_TRACE("resolve RunContext from runnable " + runnable.toString());
 
-    auto layer = RuntimeLayer::create(runnable, *this);
+    std::optional<UnresolvedLayer> pendingBase;
+    std::optional<UnresolvedLayer> pendingRuntime;
+    std::optional<UnresolvedLayer> pendingApp;
+    std::list<UnresolvedLayer> pendingExtensions;
+
+    auto layer = UnresolvedLayer::create(runnable, repo);
     if (!layer) {
         return LINGLONG_ERR(layer);
     }
 
-    auto info = layer->getCachedItem().info;
+    auto info = layer->getPrimaryItem().info;
     targetId = info.id;
     if (info.kind == "base") {
-        baseLayer = std::move(layer).value();
+        pendingBase = std::move(layer).value();
     } else if (info.kind == "app") {
-        appLayer = std::move(layer).value();
+        pendingApp = std::move(layer).value();
         auto runtime = opts.runtimeRef.value_or(info.runtime.value_or(""));
         if (!runtime.empty()) {
             auto runtimeFuzzyRef = package::FuzzyReference::parse(runtime);
@@ -133,20 +138,20 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
             if (!ref) {
                 return LINGLONG_ERR("ref doesn't exist " + runtimeFuzzyRef->toString());
             }
-            auto res = RuntimeLayer::create(std::move(ref).value(), *this);
+            auto res = UnresolvedLayer::create(std::move(ref).value(), repo);
             if (!res) {
                 return LINGLONG_ERR(res);
             }
-            runtimeLayer = std::move(res).value();
+            pendingRuntime = std::move(res).value();
         }
     } else if (info.kind == "runtime") {
-        runtimeLayer = std::move(layer).value();
+        pendingRuntime = std::move(layer).value();
     } else {
         return LINGLONG_ERR(fmt::format("kind {} is not runnable", info.kind));
     }
 
     // base layer must be resolved for all kinds
-    if (!baseLayer) {
+    if (!pendingBase) {
         auto baseRef = opts.baseRef.value_or(info.base);
         auto baseFuzzyRef = package::FuzzyReference::parse(baseRef);
         if (!baseFuzzyRef) {
@@ -157,36 +162,39 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
         if (!ref) {
             return LINGLONG_ERR(ref);
         }
-        auto res = RuntimeLayer::create(std::move(ref).value(), *this);
+        auto res = UnresolvedLayer::create(std::move(ref).value(), repo);
         if (!res) {
             return LINGLONG_ERR(res);
         }
-        baseLayer = std::move(res).value();
+        pendingBase = std::move(res).value();
     }
 
     // resolve base extension
     auto ret = resolveLayerExtensions(
-      *baseLayer,
-      matchedExtensionDefines(baseLayer->getReference(), opts.externalExtensionDefs));
+      *pendingBase,
+      matchedExtensionDefines(pendingBase->getReference(), opts.externalExtensionDefs),
+      pendingExtensions);
     if (!ret) {
         return LINGLONG_ERR(ret);
     }
 
     // resolve runtime extension
-    if (runtimeLayer) {
+    if (pendingRuntime) {
         auto ret = resolveLayerExtensions(
-          *runtimeLayer,
-          matchedExtensionDefines(runtimeLayer->getReference(), opts.externalExtensionDefs));
+          *pendingRuntime,
+          matchedExtensionDefines(pendingRuntime->getReference(), opts.externalExtensionDefs),
+          pendingExtensions);
         if (!ret) {
             return LINGLONG_ERR(ret);
         }
     }
 
     // resolve app extension
-    if (appLayer) {
+    if (pendingApp) {
         auto ret = resolveLayerExtensions(
-          *appLayer,
-          matchedExtensionDefines(appLayer->getReference(), opts.externalExtensionDefs));
+          *pendingApp,
+          matchedExtensionDefines(pendingApp->getReference(), opts.externalExtensionDefs),
+          pendingExtensions);
         if (!ret) {
             return LINGLONG_ERR(ret);
         }
@@ -199,16 +207,16 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
             return LINGLONG_ERR(manualExtensionDef);
         }
 
-        RuntimeLayer *targetLayer = nullptr;
-        if (appLayer) {
-            targetLayer = &*appLayer;
-        } else if (runtimeLayer) {
-            targetLayer = &*runtimeLayer;
+        UnresolvedLayer *targetLayer = nullptr;
+        if (pendingApp) {
+            targetLayer = &*pendingApp;
+        } else if (pendingRuntime) {
+            targetLayer = &*pendingRuntime;
         } else {
-            targetLayer = &*baseLayer;
+            targetLayer = &*pendingBase;
         }
 
-        auto ret = resolveExtension(*targetLayer, *manualExtensionDef);
+        auto ret = resolveExtension(*targetLayer, *manualExtensionDef, pendingExtensions);
         if (!ret) {
             return LINGLONG_ERR(ret);
         }
@@ -244,7 +252,11 @@ utils::error::Result<void> RunContext::resolve(const linglong::package::Referenc
     }
 
     // all reference are cleard , we can get actual layer directory now
-    return resolveLayer(opts.depsExcludeDev, opts.appModules.value_or(std::vector<std::string>{}));
+    return resolveLayers(std::move(*pendingBase),
+                         std::move(pendingRuntime),
+                         std::move(pendingApp),
+                         std::move(pendingExtensions),
+                         opts);
 }
 
 utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProject &target,
@@ -252,6 +264,11 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
                                                const api::types::v1::BuilderProjectLock &lock)
 {
     LINGLONG_TRACE("resolve RunContext from builder project " + target.package.id);
+
+    std::optional<UnresolvedLayer> pendingBase;
+    std::optional<UnresolvedLayer> pendingRuntime;
+    std::optional<UnresolvedLayer> pendingApp;
+    std::list<UnresolvedLayer> pendingExtensions;
 
     auto targetRef = package::Reference::fromBuilderProject(target);
     if (!targetRef) {
@@ -287,13 +304,13 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
             return LINGLONG_ERR("invalid locked runtime reference", ref);
         }
 
-        auto res = RuntimeLayer::create(std::move(ref).value(), *this);
+        auto res = UnresolvedLayer::create(std::move(ref).value(), repo);
         if (!res) {
             return LINGLONG_ERR(res);
         }
-        runtimeLayer = std::move(res).value();
+        pendingRuntime = std::move(res).value();
     } else {
-        runtimeLayer.reset();
+        pendingRuntime.reset();
     }
 
     auto ref = builder::lockedDependencyReference(*base);
@@ -301,11 +318,11 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
         return LINGLONG_ERR("invalid locked base reference", ref);
     }
 
-    auto res = RuntimeLayer::create(std::move(ref).value(), *this);
+    auto res = UnresolvedLayer::create(std::move(ref).value(), repo);
     if (!res) {
         return LINGLONG_ERR(res);
     }
-    baseLayer = std::move(res).value();
+    pendingBase = std::move(res).value();
 
     auto timezoneRet = resolveTimeZone();
     if (!timezoneRet) {
@@ -322,17 +339,27 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::BuilderProj
     // from pre-creating host-only mount points.
     contextCfg.hostDynamic.reset();
 
-    return resolveLayer(false,
-                        {},
-                        base->resolved.modules,
-                        runtime != lock.dependencies.end()
-                          ? std::make_optional(runtime->resolved.modules)
-                          : std::nullopt);
+    ResolveOptions options;
+    options.allowTemporaryMerge = true;
+    options.baseModules = base->resolved.modules;
+    if (runtime != lock.dependencies.end()) {
+        options.runtimeModules = runtime->resolved.modules;
+    }
+    return resolveLayers(std::move(*pendingBase),
+                         std::move(pendingRuntime),
+                         std::move(pendingApp),
+                         std::move(pendingExtensions),
+                         options);
 }
 
 utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextConfig &config)
 {
     LINGLONG_TRACE("resolve RunContext from config");
+
+    std::optional<UnresolvedLayer> pendingBase;
+    std::optional<UnresolvedLayer> pendingRuntime;
+    std::optional<UnresolvedLayer> pendingApp;
+    std::list<UnresolvedLayer> pendingExtensions;
 
     if (config.version != runContextConfigVersion) {
         return LINGLONG_ERR(fmt::format("run context config version mismatch: config version {}, "
@@ -341,7 +368,12 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
                                         runContextConfigVersion));
     }
 
-    auto createLayer = [this](const std::string &refStr) -> utils::error::Result<RuntimeLayer> {
+    if (!config.modules) {
+        return LINGLONG_ERR("run context config is missing recorded modules");
+    }
+
+    auto createLayer =
+      [this, &config](const std::string &refStr) -> utils::error::Result<UnresolvedLayer> {
         LINGLONG_TRACE("create runtime layer");
         if (refStr.empty()) {
             return LINGLONG_ERR("reference is empty");
@@ -352,15 +384,20 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return LINGLONG_ERR(ref);
         }
 
-        auto layer = RuntimeLayer::create(*ref, *this);
+        const auto found = config.modules->find(ref->toString());
+        if (found == config.modules->end()) {
+            return LINGLONG_ERR("missing recorded modules for " + ref->toString());
+        }
+
+        auto layer = UnresolvedLayer::create(*ref, repo, found->second);
         if (!layer) {
             return LINGLONG_ERR(layer);
         }
 
         return std::move(layer).value();
     };
-    auto findTargetLayer = [this](const std::string &targetRefStr)
-      -> utils::error::Result<std::reference_wrapper<RuntimeLayer>> {
+    auto findTargetLayer = [&](const std::string &targetRefStr)
+      -> utils::error::Result<std::reference_wrapper<UnresolvedLayer>> {
         LINGLONG_TRACE("find target layer");
 
         auto fuzzyRef = package::FuzzyReference::parse(targetRefStr);
@@ -368,7 +405,7 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return LINGLONG_ERR("failed to parse target layer reference", fuzzyRef);
         }
 
-        auto matches = [&fuzzyRef](RuntimeLayer &layer) {
+        auto matches = [&fuzzyRef](UnresolvedLayer &layer) {
             const auto &ref = layer.getReference();
             if (fuzzyRef->id != ref.id) {
                 return false;
@@ -386,14 +423,14 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return true;
         };
 
-        if (appLayer && matches(*appLayer)) {
-            return std::ref(*appLayer);
+        if (pendingApp && matches(*pendingApp)) {
+            return std::ref(*pendingApp);
         }
-        if (runtimeLayer && matches(*runtimeLayer)) {
-            return std::ref(*runtimeLayer);
+        if (pendingRuntime && matches(*pendingRuntime)) {
+            return std::ref(*pendingRuntime);
         }
-        if (baseLayer && matches(*baseLayer)) {
-            return std::ref(*baseLayer);
+        if (pendingBase && matches(*pendingBase)) {
+            return std::ref(*pendingBase);
         }
 
         return LINGLONG_ERR(fmt::format("target layer not found: {}", targetRefStr));
@@ -405,7 +442,7 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return LINGLONG_ERR("failed to create base layer", result);
         }
 
-        baseLayer = std::move(result).value();
+        pendingBase = std::move(result).value();
     }
 
     if (config.runtime && !config.runtime->empty()) {
@@ -414,7 +451,7 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return LINGLONG_ERR("failed to create runtime layer", result);
         }
 
-        runtimeLayer = std::move(result).value();
+        pendingRuntime = std::move(result).value();
     }
 
     if (config.app && !config.app->empty()) {
@@ -423,18 +460,18 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
             return LINGLONG_ERR("failed to create app layer", result);
         }
 
-        appLayer = std::move(result).value();
+        pendingApp = std::move(result).value();
     }
 
-    if (appLayer) {
-        targetId = appLayer->getReference().id;
-    } else if (runtimeLayer) {
-        targetId = runtimeLayer->getReference().id;
-    } else if (baseLayer) {
-        targetId = baseLayer->getReference().id;
+    if (pendingApp) {
+        targetId = pendingApp->getReference().id;
+    } else if (pendingRuntime) {
+        targetId = pendingRuntime->getReference().id;
+    } else if (pendingBase) {
+        targetId = pendingBase->getReference().id;
     }
 
-    if (!baseLayer) {
+    if (!pendingBase) {
         return LINGLONG_ERR("base layer is required");
     }
 
@@ -451,13 +488,13 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
                     return LINGLONG_ERR("failed to create extension layer", result);
                 }
 
-                auto &extLayer = extensionLayers.emplace_back(std::move(result).value());
-                if (extLayer.getCachedItem().info.kind != "extension") {
+                auto &extLayer = pendingExtensions.emplace_back(std::move(result).value());
+                if (extLayer.getPrimaryItem().info.kind != "extension") {
                     return LINGLONG_ERR("invalid extension kind in config.extensions");
                 }
 
                 api::types::v1::ExtensionDefine extDef;
-                const auto &targetInfo = targetLayer->get().getCachedItem().info;
+                const auto &targetInfo = targetLayer->get().getPrimaryItem().info;
                 const auto *matchedDef = [&]() -> const api::types::v1::ExtensionDefine * {
                     if (!targetInfo.extensions) {
                         return nullptr;
@@ -486,9 +523,8 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
                     extDef = std::move(manualDefs->front());
                 }
 
-                extLayer.setExtensionInfo(RuntimeLayer::ExtensionRuntimeLayerInfo{
+                extLayer.setExtensionInfo(LayerExtensionInfo{
                   .extensionInfo = std::move(extDef),
-                  .extensionLayer = std::ref(extLayer),
                   .forRef = targetRefStr,
                 });
             }
@@ -507,7 +543,10 @@ utils::error::Result<void> RunContext::resolve(const api::types::v1::RunContextC
     contextCfg.mounts = config.mounts;
     contextCfg.version = runContextConfigVersion;
 
-    return resolveLayer(false, {});
+    return resolveLayers(std::move(*pendingBase),
+                         std::move(pendingRuntime),
+                         std::move(pendingApp),
+                         std::move(pendingExtensions));
 }
 
 utils::error::Result<void> RunContext::setupCDIDevices(generator::ContainerCfgBuilder &builder,
@@ -541,47 +580,63 @@ utils::error::Result<void> RunContext::setupCDIDevices(generator::ContainerCfgBu
     return LINGLONG_OK;
 }
 
-utils::error::Result<void>
-RunContext::resolveLayer(bool depsExcludeDev,
-                         const std::vector<std::string> &appModules,
-                         const std::optional<std::vector<std::string>> &baseModules,
-                         const std::optional<std::vector<std::string>> &runtimeModules)
+utils::error::Result<void> RunContext::resolveLayers(UnresolvedLayer base,
+                                                     std::optional<UnresolvedLayer> runtime,
+                                                     std::optional<UnresolvedLayer> app,
+                                                     std::list<UnresolvedLayer> extensions,
+                                                     const ResolveOptions &options)
 {
     LINGLONG_TRACE("resolve layers");
 
     std::optional<std::vector<std::string>> depsExcludeModules;
-    if (depsExcludeDev) {
+    if (options.depsExcludeDev) {
         depsExcludeModules = std::vector<std::string>{ "develop" };
     }
-    auto ref = baseLayer->resolveLayer(baseModules, depsExcludeModules);
-    if (!ref.has_value()) {
-        return LINGLONG_ERR("failed to resolve base layer", ref);
+    auto baseResult =
+      base.resolve(repo, options.baseModules, depsExcludeModules, options.allowTemporaryMerge);
+    if (!baseResult) {
+        return LINGLONG_ERR("failed to resolve base layer", baseResult);
+    }
+    std::optional<ResolvedLayer> resolvedBase(std::move(*baseResult));
+    std::optional<ResolvedLayer> resolvedApp;
+    std::optional<ResolvedLayer> resolvedRuntime;
+    std::list<ResolvedLayer> resolvedExtensions;
+
+    if (app) {
+        auto include = options.appModules;
+        if (include && include->empty()) {
+            include.reset();
+        }
+        auto result = app->resolve(repo, include, std::nullopt, options.allowTemporaryMerge);
+        if (!result) {
+            return LINGLONG_ERR("failed to resolve app layer", result);
+        }
+        resolvedApp = std::move(*result);
     }
 
-    if (appLayer) {
-        std::optional<std::vector<std::string>> appIncludeModules;
-        if (!appModules.empty()) {
-            appIncludeModules = appModules;
+    if (runtime) {
+        auto result = runtime->resolve(repo,
+                                       options.runtimeModules,
+                                       depsExcludeModules,
+                                       options.allowTemporaryMerge);
+        if (!result) {
+            return LINGLONG_ERR("failed to resolve runtime layer", result);
         }
-        auto ref = appLayer->resolveLayer(appIncludeModules);
-        if (!ref.has_value()) {
-            return LINGLONG_ERR("failed to resolve app layer", ref);
-        }
+        resolvedRuntime = std::move(*result);
     }
 
-    if (runtimeLayer) {
-        auto ref = runtimeLayer->resolveLayer(runtimeModules, depsExcludeModules);
-        if (!ref.has_value()) {
-            return LINGLONG_ERR("failed to resolve runtime layer", ref);
+    for (const auto &extension : extensions) {
+        auto result =
+          extension.resolve(repo, std::nullopt, std::nullopt, options.allowTemporaryMerge);
+        if (!result) {
+            return LINGLONG_ERR("failed to resolve extension layer", result);
         }
+        resolvedExtensions.push_back(std::move(*result));
     }
 
-    for (auto &ext : extensionLayers) {
-        if (!ext.resolveLayer()) {
-            LogW("ignore failed extension layer");
-            continue;
-        }
-
+    auto resolvedEnvironment = environment;
+    auto resolvedConfig = contextCfg;
+    for (auto &ext : resolvedExtensions) {
         const auto &extensionOf = ext.getExtensionInfo();
         if (!extensionOf) {
             LogW("failed getExtensionInfo, skip");
@@ -589,7 +644,7 @@ RunContext::resolveLayer(bool depsExcludeDev,
         }
 
         const auto &extensionDefine = extensionOf->extensionInfo;
-        const auto &extInfo = ext.getCachedItem().info;
+        const auto &extInfo = ext.getPrimaryItem().info;
         if (!extInfo.extImpl) {
             LogW("no ext_impl found for {}", ext.getReference().toString());
             continue;
@@ -615,7 +670,7 @@ RunContext::resolveLayer(bool depsExcludeDev,
               env.second,
               "$PREFIX",
               generator::ContainerCfgBuilder::extensionMountPoint(ext.getReference().id).string());
-            auto &value = environment[env.first];
+            auto &value = resolvedEnvironment[env.first];
             if (value.empty()) {
                 value = defaultValue;
             }
@@ -629,35 +684,54 @@ RunContext::resolveLayer(bool depsExcludeDev,
         }
     }
 
-    if (baseLayer) {
-        contextCfg.base = baseLayer->getReference().toString();
-    }
+    resolvedConfig.base = resolvedBase->getReference().toString();
+    resolvedConfig.runtime = resolvedRuntime
+      ? std::make_optional(resolvedRuntime->getReference().toString())
+      : std::nullopt;
+    resolvedConfig.app =
+      resolvedApp ? std::make_optional(resolvedApp->getReference().toString()) : std::nullopt;
 
-    if (runtimeLayer) {
-        contextCfg.runtime = runtimeLayer->getReference().toString();
-    }
-
-    if (appLayer) {
-        contextCfg.app = appLayer->getReference().toString();
-    }
-
-    contextCfg.version = runContextConfigVersion;
-    contextCfg.extensions = std::map<std::string, std::vector<std::string>>{};
-    for (const auto &extension : extensionLayers) {
+    resolvedConfig.version = runContextConfigVersion;
+    resolvedConfig.extensions = std::map<std::string, std::vector<std::string>>{};
+    for (const auto &extension : resolvedExtensions) {
         const auto &extInfo = extension.getExtensionInfo();
         if (extInfo) {
             auto forRef = extInfo->forRef;
             auto extRef = extension.getReference().toString();
 
-            if (contextCfg.extensions->find(forRef) == contextCfg.extensions->end()) {
-                (*contextCfg.extensions)[forRef] = std::vector<std::string>{};
+            if (resolvedConfig.extensions->find(forRef) == resolvedConfig.extensions->end()) {
+                (*resolvedConfig.extensions)[forRef] = std::vector<std::string>{};
             }
-            (*contextCfg.extensions)[forRef].push_back(extRef);
+            (*resolvedConfig.extensions)[forRef].push_back(extRef);
         }
     }
 
-    containerID = runtime::genContainerID(contextCfg);
+    std::map<std::string, std::map<std::string, std::string>> modules;
+    auto recordModules = [&](const ResolvedLayer &layer) -> bool {
+        const auto [it, inserted] =
+          modules.emplace(layer.getReference().toString(), layer.getModules());
+        return inserted || it->second == layer.getModules();
+    };
+    for (const auto *layer : { &resolvedBase, &resolvedRuntime, &resolvedApp }) {
+        if (*layer && !recordModules(**layer)) {
+            return LINGLONG_ERR("one reference resolved to different module views");
+        }
+    }
+    for (const auto &layer : resolvedExtensions) {
+        if (!recordModules(layer)) {
+            return LINGLONG_ERR("one reference resolved to different extension views");
+        }
+    }
+    resolvedConfig.modules = std::move(modules);
+    auto resolvedID = runtime::genContainerID(resolvedConfig);
 
+    baseLayer = std::move(resolvedBase);
+    runtimeLayer = std::move(resolvedRuntime);
+    appLayer = std::move(resolvedApp);
+    extensionLayers = std::move(resolvedExtensions);
+    environment = std::move(resolvedEnvironment);
+    contextCfg = std::move(resolvedConfig);
+    containerID = std::move(resolvedID);
     return LINGLONG_OK;
 }
 
@@ -833,13 +907,15 @@ void RunContext::resolveHostDynamic()
 }
 
 utils::error::Result<void> RunContext::resolveLayerExtensions(
-  RuntimeLayer &layer, const std::vector<api::types::v1::ExtensionDefine> &externalExtensionDefs)
+  const UnresolvedLayer &layer,
+  const std::vector<api::types::v1::ExtensionDefine> &externalExtensionDefs,
+  std::list<UnresolvedLayer> &extensions)
 {
-    LINGLONG_TRACE("resolve RuntimeLayer extension");
+    LINGLONG_TRACE("resolve UnresolvedLayer extension");
 
-    const auto &info = layer.getCachedItem().info;
+    const auto &info = layer.getPrimaryItem().info;
     if (info.extensions) {
-        auto res = resolveExtension(layer, *info.extensions, info.channel, true);
+        auto res = resolveExtension(layer, *info.extensions, extensions, info.channel, true);
         if (!res) {
             return LINGLONG_ERR(res);
         }
@@ -847,15 +923,16 @@ utils::error::Result<void> RunContext::resolveLayerExtensions(
 
     // merge external extensions
     if (!externalExtensionDefs.empty()) {
-        return resolveExtension(layer, externalExtensionDefs, info.channel, true);
+        return resolveExtension(layer, externalExtensionDefs, extensions, info.channel, true);
     }
 
     return LINGLONG_OK;
 }
 
 utils::error::Result<void>
-RunContext::resolveExtension(RuntimeLayer &targetLayer,
+RunContext::resolveExtension(const UnresolvedLayer &targetLayer,
                              const std::vector<api::types::v1::ExtensionDefine> &extDefs,
+                             std::list<UnresolvedLayer> &extensions,
                              std::optional<std::string> channel,
                              bool skipOnNotFound)
 {
@@ -891,19 +968,18 @@ RunContext::resolveExtension(RuntimeLayer &targetLayer,
             return LINGLONG_ERR("extension is not installed", ref);
         }
 
-        auto layer = RuntimeLayer::create(*ref, *this);
+        auto layer = UnresolvedLayer::create(*ref, repo);
         if (!layer) {
             return LINGLONG_ERR(layer);
         }
 
-        if (layer->getCachedItem().info.kind != "extension") {
+        if (layer->getPrimaryItem().info.kind != "extension") {
             return LINGLONG_ERR(fmt::format("{} is not an extension", ref->toString()));
         }
 
-        auto &extensionLayer = extensionLayers.emplace_back(std::move(layer).value());
-        extensionLayer.setExtensionInfo(RuntimeLayer::ExtensionRuntimeLayerInfo{
+        auto &extensionLayer = extensions.emplace_back(std::move(layer).value());
+        extensionLayer.setExtensionInfo(LayerExtensionInfo{
           .extensionInfo = extDef,
-          .extensionLayer = std::ref(extensionLayer),
           .forRef = targetLayer.getReference().toString(),
         });
     }
@@ -1019,13 +1095,13 @@ utils::error::Result<void> RunContext::fillContextCfg(
         return LINGLONG_ERR("run context doesn't resolved");
     }
 
-    builder.setBasePath(baseLayer->getLayerDir()->filesDirPath());
+    builder.setBasePath(baseLayer->getLayerDir().filesDirPath());
 
     if (appOutput) {
         builder.setAppPath(*appOutput, false);
     } else {
         if (appLayer) {
-            builder.setAppPath(appLayer->getLayerDir()->filesDirPath());
+            builder.setAppPath(appLayer->getLayerDir().filesDirPath());
         }
     }
 
@@ -1033,7 +1109,7 @@ utils::error::Result<void> RunContext::fillContextCfg(
         builder.setRuntimePath(*runtimeOutput, false);
     } else {
         if (runtimeLayer) {
-            builder.setRuntimePath(runtimeLayer->getLayerDir()->filesDirPath());
+            builder.setRuntimePath(runtimeLayer->getLayerDir().filesDirPath());
         }
     }
 
@@ -1050,7 +1126,7 @@ utils::error::Result<void> RunContext::fillContextCfg(
     }
 
     for (auto &ext : extensionLayers) {
-        const auto &info = ext.getCachedItem().info;
+        const auto &info = ext.getPrimaryItem().info;
         if (info.extImpl && info.extImpl->deviceNodes) {
             for (auto &node : *info.extImpl->deviceNodes) {
                 ocppi::runtime::config::types::Mount mount = {
@@ -1071,7 +1147,7 @@ utils::error::Result<void> RunContext::fillContextCfg(
           .destination = generator::ContainerCfgBuilder::extensionMountPoint(name),
           .gidMappings = {},
           .options = { { "rbind", "ro" } },
-          .source = ext.getLayerDir()->filesDirPath(),
+          .source = ext.getLayerDir().filesDirPath(),
           .type = "bind",
           .uidMappings = {},
         });
@@ -1100,8 +1176,8 @@ utils::error::Result<void> RunContext::fillExtraAppMounts(generator::ContainerCf
     LINGLONG_TRACE("fill extra app mounts");
 
     auto fillPermissionsBinds = [&builder,
-                                 &bundlePath](RuntimeLayer &layer) -> utils::error::Result<void> {
-        const auto &info = layer.getCachedItem().info;
+                                 &bundlePath](ResolvedLayer &layer) -> utils::error::Result<void> {
+        const auto &info = layer.getPrimaryItem().info;
 
         if (info.permissions) {
             std::vector<ocppi::runtime::config::types::Mount> applicationMounts{};
@@ -1203,7 +1279,7 @@ utils::error::Result<std::filesystem::path> RunContext::getBaseLayerPath() const
         return LINGLONG_ERR("run context doesn't resolved");
     }
 
-    return baseLayer->getLayerDir()->path();
+    return baseLayer->getLayerDir().path();
 }
 
 utils::error::Result<std::filesystem::path> RunContext::getRuntimeLayerPath() const
@@ -1214,10 +1290,10 @@ utils::error::Result<std::filesystem::path> RunContext::getRuntimeLayerPath() co
         return LINGLONG_ERR("no runtime layer exist");
     }
 
-    return runtimeLayer->getLayerDir()->path();
+    return runtimeLayer->getLayerDir().path();
 }
 
-utils::error::Result<std::reference_wrapper<RuntimeLayer>> RunContext::getTargetLayer()
+utils::error::Result<std::reference_wrapper<ResolvedLayer>> RunContext::getTargetLayer()
 {
     LINGLONG_TRACE("get target layer");
 
@@ -1234,18 +1310,18 @@ utils::error::Result<std::reference_wrapper<RuntimeLayer>> RunContext::getTarget
     return LINGLONG_ERR("no layer resolved");
 }
 
-utils::error::Result<api::types::v1::RepositoryCacheLayersItem> RunContext::getCachedTargetItem()
+utils::error::Result<api::types::v1::RepositoryCacheLayersItem> RunContext::getTargetPrimaryItem()
 {
-    LINGLONG_TRACE("get cached target item");
+    LINGLONG_TRACE("get target primary item");
 
     if (appLayer) {
-        return appLayer->getCachedItem();
+        return appLayer->getPrimaryItem();
     }
     if (runtimeLayer) {
-        return runtimeLayer->getCachedItem();
+        return runtimeLayer->getPrimaryItem();
     }
     if (baseLayer) {
-        return baseLayer->getCachedItem();
+        return baseLayer->getPrimaryItem();
     }
 
     return LINGLONG_ERR("no layer resolved");

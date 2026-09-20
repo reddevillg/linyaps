@@ -22,10 +22,10 @@ RefInstallationAction::create(package::FuzzyReference fuzzyRef,
                               PackageManager &pm,
                               repo::OSTreeRepo &repo,
                               api::types::v1::CommonOptions opts,
-                              std::optional<api::types::v1::Repo> usedRepo)
+                              std::optional<std::string> repoAlias)
 {
     auto p =
-      new RefInstallationAction(fuzzyRef, modules, pm, repo, std::move(opts), std::move(usedRepo));
+      new RefInstallationAction(fuzzyRef, modules, pm, repo, std::move(opts), std::move(repoAlias));
     return std::shared_ptr<RefInstallationAction>(p);
 }
 
@@ -56,11 +56,11 @@ RefInstallationAction::RefInstallationAction(package::FuzzyReference fuzzyRef,
                                              PackageManager &pm,
                                              repo::OSTreeRepo &repo,
                                              api::types::v1::CommonOptions opts,
-                                             std::optional<api::types::v1::Repo> usedRepo)
+                                             std::optional<std::string> repoAlias)
     : Action(pm, repo, opts)
     , fuzzyRef(std::move(fuzzyRef))
     , modules(std::move(modules))
-    , usedRepo(std::move(usedRepo))
+    , repoAlias(std::move(repoAlias))
     , taskTotalSize(0)
     , taskNeededSize(0)
     , taskFetchedSize(0)
@@ -96,27 +96,41 @@ utils::error::Result<void> RefInstallationAction::doAction(PackageTask &task)
         QObject::disconnect(dataConnection);
     });
 
-    auto res = preInstall(task);
+    auto plan = preInstall(task);
+    if (!plan) {
+        return LINGLONG_ERR(plan);
+    }
+
+    auto res = install(task, *plan);
     if (!res) {
         return res;
     }
 
-    res = install(task);
-    if (!res) {
-        return res;
-    }
-
-    return postInstall(task);
+    return postInstall(task, *plan);
 }
 
-utils::error::Result<void> RefInstallationAction::preInstall(Task &task)
+utils::error::Result<RefInstallationAction::InstallPlan>
+RefInstallationAction::preInstall(Task &task)
 {
     LINGLONG_TRACE("ref installation preInstall");
 
     task.updateState(linglong::api::types::v1::State::Processing,
                      fmt::format("Installing {} - Preparing...", fuzzyRef.id));
 
-    installingExtraModulesOnly = extraModuleOnly(modules);
+    if (modules.empty()) {
+        return LINGLONG_ERR("no modules requested");
+    }
+
+    std::optional<api::types::v1::Repo> usedRepo;
+    if (repoAlias) {
+        auto selected = repo.getRepoByAlias(*repoAlias);
+        if (!selected) {
+            return LINGLONG_ERR(selected);
+        }
+        usedRepo = std::move(*selected);
+    }
+
+    const bool installingExtraModulesOnly = extraModuleOnly(modules);
     auto localRef = repo.latestLocalReference(fuzzyRef);
     if (installingExtraModulesOnly) {
         if (!localRef) {
@@ -124,322 +138,230 @@ utils::error::Result<void> RefInstallationAction::preInstall(Task &task)
                                 utils::error::ErrorCode::AppInstallModuleRequireAppFirst);
         }
 
-        // filter out the modules that are already installed
-        std::vector<std::string> toInstall;
-        for (const auto &module : modules) {
-            auto ret = repo.getLayerItem(*localRef, module);
-            if (!ret) {
-                toInstall.emplace_back(module);
-            }
-        }
-        if (toInstall.empty()) {
-            return LINGLONG_ERR("no modules to install",
-                                utils::error::ErrorCode::AppInstallModuleAlreadyExists);
-        }
-        modules = std::move(toInstall);
-
         // Use the locally installed binary module's version to locate corresponding remote
         // modules
         fuzzyRef.version = localRef->version.toString();
-    } else if (localRef && localRef->version.toString() == fuzzyRef.version) {
-        // if the user-specified version exactly matches the locally installed version
-        return LINGLONG_ERR("package already installed",
-                            utils::error::ErrorCode::AppInstallAlreadyInstalled);
     }
 
-    // find all candidate remote packages
-    auto candidates = repo.matchRemoteByPriority(fuzzyRef, usedRepo);
-    if (!candidates) {
-        return LINGLONG_ERR(candidates);
+    const bool localMain = localRef && localRef->version.toString() == fuzzyRef.version;
+    std::optional<InstallPlan> plan;
+    if (localMain) {
+        auto layer = repo.getLayerItem(*localRef);
+        if (!layer) {
+            return LINGLONG_ERR(layer);
+        }
+
+        if (installingExtraModulesOnly && layer->info.kind == "app") {
+            auto policy = checkAppExtraModuleInstallPolicy(repo, *localRef);
+            if (!policy) {
+                return LINGLONG_ERR(policy);
+            }
+        }
+
+        auto created = createInstallPlan(*localRef, layer->info.kind == "app");
+        if (!created) {
+            return LINGLONG_ERR(created);
+        }
+
+        plan = std::move(*created);
     }
 
-    // find the latest package from candidates
-    auto target = candidates->getLatestPackage();
-    if (!target) {
-        return LINGLONG_ERR("package not found",
-                            utils::error::ErrorCode::AppInstallNotFoundFromRemote);
-    }
+    std::optional<repo::RemotePackages> candidates;
+    if (!plan || !plan->modulesAvailableLocally) {
+        auto remote = repo.matchRemoteByPriority(fuzzyRef, usedRepo);
+        if (!remote) {
+            return LINGLONG_ERR(remote);
+        }
+        candidates = std::move(*remote);
 
-    auto operation = getActionOperation(target->second.get(), installingExtraModulesOnly);
-    if (!operation) {
-        return LINGLONG_ERR(operation);
-    }
-    if (operation->newRef) {
-        operation->newRef->repo = target->first.get();
-    }
+        if (!plan) {
+            auto target = candidates->getLatestPackage();
+            if (!target) {
+                return LINGLONG_ERR("package not found",
+                                    utils::error::ErrorCode::AppInstallNotFoundFromRemote);
+            }
 
-    if (operation->operation == ActionOperation::Overwrite) {
-        return LINGLONG_ERR("package already installed",
-                            utils::error::ErrorCode::AppInstallAlreadyInstalled);
-    }
-    if (operation->operation == ActionOperation::Downgrade && !options.force) {
-        return LINGLONG_ERR("latest version already installed",
-                            utils::error::ErrorCode::AppInstallNeedDowngrade);
-    }
+            const auto &targetInfo = target->second.get();
+            auto targetRef = package::Reference::fromPackageInfo(targetInfo);
+            if (!targetRef) {
+                return LINGLONG_ERR(targetRef);
+            }
 
-    if (operation->operation == ActionOperation::Policy::Upgrade && !options.skipInteraction) {
-        auto additionalMessage = api::types::v1::PackageManager1RequestInteractionAdditionalMessage{
-            .localRef = operation->oldRef->toString(),
-            .remoteRef = operation->newRef->reference.toString()
-        };
-        if (!mainTask->requestInteraction(api::types::v1::InteractionMessageType::Upgrade,
-                                          additionalMessage)) {
-            mainTask->Cancel();
-            return LINGLONG_ERR("action canceled");
+            auto created = createInstallPlan(std::move(*targetRef), targetInfo.kind == "app");
+            if (!created) {
+                return LINGLONG_ERR(created);
+            }
+            plan = std::move(*created);
         }
     }
 
-    this->operation = std::move(operation).value();
-    this->candidates = std::move(candidates).value();
-
-    return LINGLONG_OK;
+    return completeInstallPlan(std::move(*plan), candidates);
 }
 
-utils::error::Result<void> RefInstallationAction::install(Task &task)
+utils::error::Result<RefInstallationAction::InstallPlan>
+RefInstallationAction::createInstallPlan(package::Reference targetRef, bool isApp)
 {
-    LINGLONG_TRACE("ref installation install");
+    LINGLONG_TRACE("create installation plan");
 
-    const auto &newRef = operation.newRef->reference;
+    InstallPlan plan{
+        .targetRef = std::move(targetRef),
+        .isApp = isApp,
+    };
 
-    auto remoteModules = candidates.getReferenceModules(newRef);
-    if (remoteModules.empty()) {
-        return LINGLONG_ERR("no modules found");
+    std::optional<package::Reference> defaultRef;
+    if (plan.isApp) {
+        auto selected = pm.findDefaultAppRef(plan.targetRef);
+        if (!selected) {
+            return LINGLONG_ERR(selected);
+        }
+        defaultRef = std::move(*selected);
+
+        auto policy = checkAppInstallPolicy(*mainTask, plan.targetRef, defaultRef);
+        if (!policy) {
+            return LINGLONG_ERR(policy);
+        }
     }
 
     auto requestedModules = modules;
-    if ((operation.operation == ActionOperation::Upgrade
-         || operation.operation == ActionOperation::Downgrade)
-        && operation.oldRef) {
-        auto localModules = repo.getModuleList(*operation.oldRef);
-        for (const auto &module : localModules) {
+    if (defaultRef && *defaultRef != plan.targetRef) {
+        for (const auto &item : repo.getDefaultView(*defaultRef)) {
+            const auto &module = item.info.packageInfoV2Module;
             if (std::find(requestedModules.begin(), requestedModules.end(), module)
                 == requestedModules.end()) {
-                requestedModules.emplace_back(module);
+                requestedModules.push_back(module);
             }
         }
     }
 
-    auto installModules = std::vector<std::string>{};
-    auto appendInstallModule = [&installModules](const std::string &module) {
-        if (std::find(installModules.begin(), installModules.end(), module)
-            == installModules.end()) {
-            installModules.emplace_back(module);
-        }
-    };
-
+    const auto activeView = repo.getActiveView(plan.targetRef);
+    bool modulesInActiveView = true;
     for (const auto &module : requestedModules) {
-        if (std::find(remoteModules.begin(), remoteModules.end(), module) != remoteModules.end()) {
-            appendInstallModule(module);
-            continue;
-        }
+        auto local = repo.getLayerItem(plan.targetRef, module);
+        plan.modulesAvailableLocally = plan.modulesAvailableLocally && local.has_value();
+        modulesInActiveView = modulesInActiveView && local
+          && std::any_of(activeView.begin(), activeView.end(), [&](const auto &item) {
+                                  return item.commit == local->commit;
+                              });
 
-        // install runtime module if binary module is not found
-        if (module == "binary"
-            && std::find(remoteModules.begin(), remoteModules.end(), "runtime")
-              != remoteModules.end()) {
-            appendInstallModule("runtime");
-            continue;
+        const auto &selected = local ? local->info.packageInfoV2Module : module;
+        if (std::find(plan.modules.begin(), plan.modules.end(), selected) == plan.modules.end()) {
+            plan.modules.push_back(selected);
         }
     }
-    if (installModules.empty()) {
-        return LINGLONG_ERR("no modules found");
+    if (modulesInActiveView && repo.hasViewDirectory(plan.targetRef, activeView)) {
+        return LINGLONG_ERR("requested modules already installed",
+                            extraModuleOnly(modules)
+                              ? utils::error::ErrorCode::AppInstallModuleAlreadyExists
+                              : utils::error::ErrorCode::AppInstallAlreadyInstalled);
     }
 
-    auto meta = repo.fetchRefMetaData(*operation.newRef, installModules.front(), true);
-    if (!meta) {
-        return LINGLONG_ERR(meta);
+    return plan;
+}
+
+utils::error::Result<RefInstallationAction::InstallPlan> RefInstallationAction::completeInstallPlan(
+  InstallPlan plan, const std::optional<repo::RemotePackages> &candidates)
+{
+    LINGLONG_TRACE("complete installation plan");
+
+    std::optional<api::types::v1::Repo> remoteRepo;
+    auto selected = plan.modules;
+    if (!plan.modulesAvailableLocally && candidates) {
+        auto selectedModules =
+          pm.selectInstallModules(plan.targetRef, plan.modules, *candidates, modules, "runtime");
+        if (!selectedModules) {
+            return LINGLONG_ERR(selectedModules);
+        }
+        selected = std::move(*selectedModules);
+
+        // Dropping unavailable inherited modules can leave a wholly local request.
+        remoteRepo = candidates->getReferenceRepo(plan.targetRef);
     }
 
-    auto info = meta->getPackageInfo();
-    if (!info) {
-        return LINGLONG_ERR(info);
+    auto target = gatherRefToInstall(plan.targetRef, selected, std::move(remoteRepo), plan.isApp);
+    if (!target) {
+        return LINGLONG_ERR(target);
     }
 
-    std::vector<std::tuple<package::ReferenceWithRepo, std::string, repo::RefMetaData>>
-      refsToInstall;
-    refsToInstall.emplace_back(
-      std::make_tuple(*operation.newRef, installModules.front(), std::move(meta).value()));
-    std::vector<package::Reference> refsForPostInstallHooks{ operation.newRef->reference };
-
-    auto gatherToInstallInfo = [this, &refsToInstall, &refsForPostInstallHooks](
-                                 package::ReferenceWithRepo refRepo,
-                                 std::string module) -> utils::error::Result<void> {
-        LINGLONG_TRACE("gather to install info");
-        auto meta = repo.fetchRefMetaData(refRepo, module);
-        if (!meta) {
-            return LINGLONG_ERR(meta);
+    if (plan.isApp && target->needsInstall()) {
+        auto info = getInstallPackageInfo(*target);
+        if (!info) {
+            return LINGLONG_ERR(info);
         }
 
-        if (std::find(refsForPostInstallHooks.begin(),
-                      refsForPostInstallHooks.end(),
-                      refRepo.reference)
-            == refsForPostInstallHooks.end()) {
-            refsForPostInstallHooks.emplace_back(refRepo.reference);
-        }
-
-        refsToInstall.emplace_back(
-          std::make_tuple(std::move(refRepo), std::move(module), std::move(meta).value()));
-        return LINGLONG_OK;
-    };
-
-    for (auto it = installModules.begin() + 1; it != installModules.end(); ++it) {
-        auto res = gatherToInstallInfo(*operation.newRef, *it);
+        auto res = gatherAppDependencies(plan.refs, *info);
         if (!res) {
             return LINGLONG_ERR(res);
         }
     }
 
-    bool isApp = (info->kind == "app");
-    if (isApp) {
-        auto gatherDepsToInstall =
-          [this, gatherToInstallInfo](
-            const std::string &refStr,
-            const std::optional<std::string> &channel) -> utils::error::Result<void> {
-            LINGLONG_TRACE("gather to install info from deps");
-            auto toInstall = pm.needToInstall(refStr, channel);
-            if (!toInstall) {
-                return LINGLONG_ERR(toInstall);
-            }
+    // Prepare dependencies before the target, including targets with only local work.
+    plan.refs.push_back(std::move(*target));
+    plan.modules.clear();
+    return plan;
+}
 
-            if (toInstall->has_value()) {
-                auto res = gatherToInstallInfo(std::move(*toInstall).value(), "binary");
-                if (!res) {
-                    return LINGLONG_ERR(res);
+utils::error::Result<void> RefInstallationAction::install(Task &task, const InstallPlan &plan)
+{
+    LINGLONG_TRACE("execute installation plan");
+
+    if (plan.needsDownload()) {
+        for (const auto &group : plan.refs) {
+            for (const auto &item : group.modulesToDownload) {
+                auto stat = repo.getRefStatistics(item.meta);
+                if (!stat) {
+                    LogW("failed to get stat {}", stat.error());
+                    continue;
                 }
+
+                taskTotalSize += stat->archived;
+                taskNeededSize += stat->needed_archived;
             }
-
-            return LINGLONG_OK;
-        };
-
-        auto gatherAppDepsToInstall =
-          [gatherDepsToInstall](
-            const api::types::v1::PackageInfoV2 &info) -> utils::error::Result<void> {
-            LINGLONG_TRACE("gather app deps to install info");
-            auto res = gatherDepsToInstall(info.base, info.channel);
-            if (!res) {
-                return LINGLONG_ERR(res);
-            }
-
-            if (info.runtime) {
-                res = gatherDepsToInstall(*info.runtime, info.channel);
-                if (!res) {
-                    return LINGLONG_ERR(res);
-                }
-            }
-
-            return LINGLONG_OK;
-        };
-
-        auto res = gatherAppDepsToInstall(*info);
-        if (!res) {
-            return LINGLONG_ERR(res);
         }
-    }
-
-    for (const auto &ref : refsToInstall) {
-        const auto &[refRepo, module, meta] = ref;
-        auto stat = repo.getRefStatistics(meta);
-        if (!stat) {
-            LogW("failed to get stat {}", stat.error());
-            continue;
-        }
-
-        taskTotalSize += stat->archived;
-        taskNeededSize += stat->needed_archived;
     }
 
     LogD("install total size {}, need download size {}", taskTotalSize, taskNeededSize);
 
-    utils::Transaction transaction;
-    // uninstall target ref if failed
-    transaction.addRollBack([this]() noexcept {
-        auto res = pm.tryUninstallRef(operation.newRef->reference);
-        if (!res) {
-            LogW("failed to roll back installed {}: {}",
-                 operation.newRef->reference.toString(),
-                 res.error());
-        }
-    });
-    for (const auto &item : refsToInstall) {
-        const auto &[refRepo, module, meta] = item;
-
-        const auto message = fmt::format("Installing {}/{}", refRepo.reference.toString(), module);
+    for (const auto &group : plan.refs) {
+        const auto message = fmt::format("Installing {}", group.ref.toString());
         setTaskMessage(message);
         task.updateStateMessage(message);
 
-        auto res = pm.installRefModule(task, refRepo, module);
-        if (!res) {
-            return LINGLONG_ERR(res);
+        auto installed = pm.installRef(task, group.ref, group.modules, group.remoteRepo);
+        if (!installed) {
+            return LINGLONG_ERR(installed);
         }
-    }
 
-    auto merged = repo.mergeModules();
-    if (!merged) {
-        LogE("failed to merge modules: {}", merged.error());
-    }
-
-    if (isApp) {
-        auto res = postInstallApp(task);
-        if (!res) {
-            return LINGLONG_ERR(res);
-        }
-    }
-
-    for (const auto &ref : refsForPostInstallHooks) {
-        auto hooks = pm.executePostInstallHooks(ref);
-        if (!hooks) {
-            LogW("failed to execute post-install hooks for {}: {}", ref.toString(), hooks.error());
-        }
-    }
-
-    transaction.commit();
-
-    return LINGLONG_OK;
-}
-
-utils::error::Result<void> RefInstallationAction::postInstallApp([[maybe_unused]] Task &task)
-{
-    LINGLONG_TRACE("post install app");
-
-    auto &newRef = operation.newRef->reference;
-    auto &oldRef = operation.oldRef;
-
-    if (installingExtraModulesOnly) {
-        for (const auto &module : modules) {
-            auto res = pm.applyApp(newRef, module);
-            if (!res) {
-                return LINGLONG_ERR(res);
-            }
-        }
-        return LINGLONG_OK;
-    }
-
-    auto res = oldRef ? pm.switchAppVersion(*oldRef, newRef, true) : pm.applyApp(newRef);
-    if (!res) {
-        return LINGLONG_ERR(res);
+        runPostInstallHooks(group.ref);
     }
 
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> RefInstallationAction::postInstall(Task &task)
+utils::error::Result<void> RefInstallationAction::postInstall(Task &task, const InstallPlan &plan)
 {
     LINGLONG_TRACE("ref installation postInstall");
 
-    if (operation.kind == "app" && operation.oldRef && !installingExtraModulesOnly) {
-        auto pruneRet = options.noAutoPrune.value_or(false) ? this->repo.prune() : pm.pruneUnused();
-        if (!pruneRet) {
-            LogE("failed to prune after installing {}: {}",
-                 operation.newRef->reference.toString(),
-                 pruneRet.error());
+    if (plan.isApp) {
+        auto cleaned = pm.cleanupOtherAppVersions(plan.targetRef);
+        if (!cleaned) {
+            LogW("failed to find old versions of {}: {}",
+                 plan.targetRef.toString(),
+                 cleaned.error());
+        }
+
+        if (cleaned && *cleaned) {
+            auto pruneRet =
+              options.noAutoPrune.value_or(false) ? this->repo.prune() : pm.pruneUnused();
+            if (!pruneRet) {
+                LogE("failed to prune after installing {}: {}",
+                     plan.targetRef.toString(),
+                     pruneRet.error());
+            }
         }
     }
 
-    auto &repo = operation.newRef->repo;
     task.updateState(linglong::api::types::v1::State::Succeed,
-                     fmt::format("Install {} (from repo: {}) success",
-                                 operation.newRef->reference.toString(),
-                                 repo.alias.value_or(repo.name)));
+                     fmt::format("Install {} success", plan.targetRef.toString()));
 
     return LINGLONG_OK;
 }

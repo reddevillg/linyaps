@@ -32,6 +32,7 @@
 #include "linglong/api/types/v1/RepositoryCache.hpp"
 #include "linglong/api/types/v1/RepositoryCacheMergedItem.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
+#include "linglong/api/types/v1/RepositoryLayerState.hpp"
 #include "linglong/api/types/v1/RepoConfigV2.hpp"
 #include "linglong/api/types/v1/RepoConfig.hpp"
 #include "linglong/api/types/v1/Repo.hpp"
@@ -301,6 +302,9 @@ void to_json(json & j, const DeviceOption & x);
 
 void from_json(const json & j, InteractionMessageType & x);
 void to_json(json & j, const InteractionMessageType & x);
+
+void from_json(const json & j, RepositoryLayerState & x);
+void to_json(json & j, const RepositoryLayerState & x);
 
 void from_json(const json & j, State & x);
 void to_json(json & j, const State & x);
@@ -1313,25 +1317,35 @@ j["version"] = x.version;
 }
 
 inline void from_json(const json & j, RepositoryCacheLayersItem& x) {
+x.active = get_stack_optional<bool>(j, "active");
 x.commit = j.at("commit").get<std::string>();
 x.deleted = get_stack_optional<bool>(j, "deleted");
 x.info = j.at("info").get<PackageInfoV2>();
 x.repo = j.at("repo").get<std::string>();
+x.state = get_stack_optional<RepositoryLayerState>(j, "state");
 }
 
 inline void to_json(json & j, const RepositoryCacheLayersItem & x) {
 j = json::object();
+if (x.active) {
+j["active"] = x.active;
+}
 j["commit"] = x.commit;
 if (x.deleted) {
 j["deleted"] = x.deleted;
 }
 j["info"] = x.info;
 j["repo"] = x.repo;
+if (x.state) {
+j["state"] = x.state;
+}
 }
 
 inline void from_json(const json & j, RepositoryCacheMergedItem& x) {
+x.active = get_stack_optional<bool>(j, "active");
 x.binaryCommit = get_stack_optional<std::string>(j, "binaryCommit");
 x.commits = j.at("commits").get<std::vector<std::string>>();
+x.deleted = get_stack_optional<bool>(j, "deleted");
 x.id = j.at("id").get<std::string>();
 x.modules = j.at("modules").get<std::vector<std::string>>();
 x.name = get_stack_optional<std::string>(j, "name");
@@ -1339,10 +1353,16 @@ x.name = get_stack_optional<std::string>(j, "name");
 
 inline void to_json(json & j, const RepositoryCacheMergedItem & x) {
 j = json::object();
+if (x.active) {
+j["active"] = x.active;
+}
 if (x.binaryCommit) {
 j["binaryCommit"] = x.binaryCommit;
 }
 j["commits"] = x.commits;
+if (x.deleted) {
+j["deleted"] = x.deleted;
+}
 j["id"] = x.id;
 j["modules"] = x.modules;
 if (x.name) {
@@ -1376,6 +1396,7 @@ x.cdiDevices = get_stack_optional<std::vector<CdiDeviceEntry>>(j, "cdiDevices");
 x.extensions = get_stack_optional<std::map<std::string, std::vector<std::string>>>(j, "extensions");
 x.hostDynamic = get_stack_optional<std::vector<Mount>>(j, "hostDynamic");
 x.instance = get_stack_optional<std::string>(j, "instance");
+x.modules = get_stack_optional<std::map<std::string, std::map<std::string, std::string>>>(j, "modules");
 x.mounts = get_stack_optional<std::vector<Mount>>(j, "mounts");
 x.overlayfs = get_stack_optional<std::string>(j, "overlayfs");
 x.resolvConf = get_stack_optional<std::string>(j, "resolvConf");
@@ -1403,6 +1424,9 @@ j["hostDynamic"] = x.hostDynamic;
 }
 if (x.instance) {
 j["instance"] = x.instance;
+}
+if (x.modules) {
+j["modules"] = x.modules;
 }
 if (x.mounts) {
 j["mounts"] = x.mounts;
@@ -1588,6 +1612,7 @@ x.repo = get_stack_optional<Repo>(j, "Repo");
 x.repoConfig = get_stack_optional<RepoConfig>(j, "RepoConfig");
 x.repoConfigV2 = get_stack_optional<RepoConfigV2>(j, "RepoConfigV2");
 x.repositoryCache = get_stack_optional<RepositoryCache>(j, "RepositoryCache");
+x.repositoryLayerState = get_stack_optional<RepositoryLayerState>(j, "RepositoryLayerState");
 x.runContextConfig = get_stack_optional<RunContextConfig>(j, "RunContextConfig");
 x.runtimeConfigure = get_stack_optional<RuntimeConfigure>(j, "RuntimeConfigure");
 x.state = get_stack_optional<State>(j, "State");
@@ -1752,6 +1777,9 @@ j["RepoConfigV2"] = x.repoConfigV2;
 if (x.repositoryCache) {
 j["RepositoryCache"] = x.repositoryCache;
 }
+if (x.repositoryLayerState) {
+j["RepositoryLayerState"] = x.repositoryLayerState;
+}
 if (x.runContextConfig) {
 j["RunContextConfig"] = x.runContextConfig;
 }
@@ -1790,6 +1818,7 @@ default: throw std::runtime_error("Unexpected value in enumeration \"DeviceOptio
 inline void from_json(const json & j, InteractionMessageType & x) {
 if (j == "Downgrade") x = InteractionMessageType::Downgrade;
 else if (j == "Install") x = InteractionMessageType::Install;
+else if (j == "Overwrite") x = InteractionMessageType::Overwrite;
 else if (j == "Uninstall") x = InteractionMessageType::Uninstall;
 else if (j == "Unknown") x = InteractionMessageType::Unknown;
 else if (j == "Upgrade") x = InteractionMessageType::Upgrade;
@@ -1800,10 +1829,29 @@ inline void to_json(json & j, const InteractionMessageType & x) {
 switch (x) {
 case InteractionMessageType::Downgrade: j = "Downgrade"; break;
 case InteractionMessageType::Install: j = "Install"; break;
+case InteractionMessageType::Overwrite: j = "Overwrite"; break;
 case InteractionMessageType::Uninstall: j = "Uninstall"; break;
 case InteractionMessageType::Unknown: j = "Unknown"; break;
 case InteractionMessageType::Upgrade: j = "Upgrade"; break;
 default: throw std::runtime_error("Unexpected value in enumeration \"InteractionMessageType\": " + std::to_string(static_cast<int>(x)));
+}
+}
+
+inline void from_json(const json & j, RepositoryLayerState & x) {
+if (j == "checking-out") x = RepositoryLayerState::CheckingOut;
+else if (j == "merging") x = RepositoryLayerState::Merging;
+else if (j == "ready") x = RepositoryLayerState::Ready;
+else if (j == "removing") x = RepositoryLayerState::Removing;
+else { throw std::runtime_error("Input JSON does not conform to schema!"); }
+}
+
+inline void to_json(json & j, const RepositoryLayerState & x) {
+switch (x) {
+case RepositoryLayerState::CheckingOut: j = "checking-out"; break;
+case RepositoryLayerState::Merging: j = "merging"; break;
+case RepositoryLayerState::Ready: j = "ready"; break;
+case RepositoryLayerState::Removing: j = "removing"; break;
+default: throw std::runtime_error("Unexpected value in enumeration \"RepositoryLayerState\": " + std::to_string(static_cast<int>(x)));
 }
 }
 

@@ -988,7 +988,7 @@ TEST(LinglongBuilder, ImportLayerRejectsMissingPath)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1009,7 +1009,7 @@ TEST(LinglongBuilder, ImportLayerRejectsDirectoryWithoutInfo)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1033,7 +1033,7 @@ TEST(LinglongBuilder, ImportLayerImportsValidDirectory)
     TempDir workingDir;
     auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(
+    auto created = linglong::repo::OSTreeRepo::loadOrCreate(
       repoRoot,
       linglong::api::types::v1::RepoConfigV2{
         .defaultRepo = "stable",
@@ -1072,15 +1072,16 @@ TEST(LinglongBuilder, ProcessProjectLockGenerateAndUpdateFetchGitSourceAndRecord
     TempDir workingDir;
     const auto repoRoot = workingDir.path() / "repo";
     ASSERT_TRUE(std::filesystem::create_directories(repoRoot));
-    auto created = linglong::repo::OSTreeRepo::create(repoRoot,
-                                                      linglong::api::types::v1::RepoConfigV2{
-                                                        .defaultRepo = "stable",
-                                                        .repos = { linglong::api::types::v1::Repo{
-                                                          .name = "stable",
-                                                          .url = "file:///nonexistent",
-                                                        } },
-                                                        .version = 2,
-                                                      });
+    auto created =
+      linglong::repo::OSTreeRepo::loadOrCreate(repoRoot,
+                                               linglong::api::types::v1::RepoConfigV2{
+                                                 .defaultRepo = "stable",
+                                                 .repos = { linglong::api::types::v1::Repo{
+                                                   .name = "stable",
+                                                   .url = "file:///nonexistent",
+                                                 } },
+                                                 .version = 2,
+                                               });
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto repo = std::move(*created);
 

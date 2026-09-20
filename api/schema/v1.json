@@ -1034,7 +1034,8 @@
         "Install",
         "Uninstall",
         "Upgrade",
-        "Downgrade"
+        "Downgrade",
+        "Overwrite"
       ]
     },
     "PackageManager1RequestInteractionAdditionalMessage": {
@@ -1305,6 +1306,16 @@
         }
       }
     },
+    "RepositoryLayerState": {
+      "title": "RepositoryLayerState",
+      "type": "string",
+      "enum": [
+        "checking-out",
+        "merging",
+        "ready",
+        "removing"
+      ]
+    },
     "RepositoryCache": {
       "title": "RepositoryCache",
       "type": "object",
@@ -1339,13 +1350,20 @@
               "info"
             ],
             "properties": {
+              "active": {
+                "type": "boolean",
+                "description": "this primary layer is the currently published application view"
+              },
               "repo": {
                 "type": "string",
                 "description": "which repo is this app belongs to"
               },
               "deleted": {
-                "description": "deleted mark",
+                "description": "exclude from resolution and schedule removal",
                 "type": "boolean"
+              },
+              "state": {
+                "$ref": "#/$defs/RepositoryLayerState"
               },
               "commit": {
                 "type": "string",
@@ -1369,9 +1387,17 @@
               "commits"
             ],
             "properties": {
+              "active": {
+                "type": "boolean",
+                "description": "this merge generation is the currently published application view"
+              },
+              "deleted": {
+                "type": "boolean",
+                "description": "obsolete merge generation awaiting removal after its reference is unused"
+              },
               "id": {
                 "type": "string",
-                "description": "binary module ostree commit hash"
+                "description": "hash of the ordered commits forming this merge generation"
               },
               "name": {
                 "type": "string",
@@ -1640,6 +1666,16 @@
         "app": {
           "type": "string"
         },
+        "modules": {
+          "description": "Exact module commits selected for each full reference",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
         "extensions": {
           "type": "object",
           "additionalProperties": {
@@ -1887,6 +1923,9 @@
     },
     "PackageManager1GetRepoInfoResult": {
       "$ref": "#/$defs/PackageManager1GetRepoInfoResult"
+    },
+    "RepositoryLayerState": {
+      "$ref": "#/$defs/RepositoryLayerState"
     },
     "RepositoryCache": {
       "$ref": "#/$defs/RepositoryCache"

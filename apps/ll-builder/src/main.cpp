@@ -788,9 +788,9 @@ You can report bugs to the linyaps team under this project: https://github.com/O
         return -1;
     }
 
-    auto repo = linglong::repo::OSTreeRepo::create(repoRoot, *repoCfg);
+    auto repo = linglong::repo::OSTreeRepo::loadOrCreate(repoRoot, *repoCfg);
     if (!repo) {
-        LogE("failed to create ostree repo {}", repo.error());
+        LogE("failed to load or create ostree repo {}", repo.error());
         return -1;
     }
 
