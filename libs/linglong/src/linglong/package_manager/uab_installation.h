@@ -34,8 +34,8 @@ public:
 
 protected:
     virtual utils::error::Result<void> preInstall(PackageTask &task);
-    virtual utils::error::Result<void> install(PackageTask &task);
-    virtual utils::error::Result<void> postInstall(PackageTask &task);
+    virtual utils::error::Result<void> install(PackageTask &task, Task &progress);
+    virtual utils::error::Result<void> postInstall(Task &task);
 
 private:
     friend class UabInstallationTest;
@@ -45,7 +45,8 @@ private:
                           repo::OSTreeRepo &repo,
                           api::types::v1::CommonOptions options);
 
-    utils::error::Result<void> installDistributionModeUAB(PackageTask &task);
+    utils::error::Result<void> installDistributionModeUAB(PackageTask &task,
+                                                          TaskContainer &progress);
     utils::error::Result<void> prepareUAB();
     utils::error::Result<void> prepareInstall(PackageTask &task,
                                               const std::vector<api::types::v1::UabLayer> &layers);

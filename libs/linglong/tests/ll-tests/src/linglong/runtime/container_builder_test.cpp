@@ -678,6 +678,10 @@ TEST_P(ContainerBuilderInvalidMountTest, RejectsUnsafeDestinationWithoutChanging
     api::types::v1::RunContextConfig config;
     config.version = "1";
     config.base = baseRef.toString();
+    config.modules.emplace();
+    for (const auto &item : repo->getDefaultView(baseRef)) {
+        (*config.modules)[baseRef.toString()][item.info.packageInfoV2Module] = item.commit;
+    }
     config.mounts = std::vector<api::types::v1::Mount>{
         { .destination = GetParam(), .source = "/host/file", .srcType = "file", .type = "bind" },
     };

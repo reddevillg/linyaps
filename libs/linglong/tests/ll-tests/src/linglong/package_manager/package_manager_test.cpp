@@ -475,7 +475,10 @@ TEST_F(PackageManagerTest, InstallRef_PreparesAndActivatesSingleModule)
     EXPECT_CALL(*repo, activateReference(source.reference, testing::Eq(std::nullopt), _, true))
       .WillOnce(Return(ok()));
 
-    auto result = pm->installRef(taskPlaceholder, source.reference, { "binary" }, source.repo);
+    auto downloads =
+      pm->createDownloadSession(taskPlaceholder,
+                                { { tempDir->path(), source, "binary", "commit-1" } });
+    auto result = pm->installRef(taskPlaceholder, source.reference, { "binary" }, downloads);
 
     EXPECT_TRUE(result.has_value());
 }
@@ -490,7 +493,10 @@ TEST_F(PackageManagerTest, InstallRef_WhenPreparationFails_DoesNotActivate)
       .WillOnce(Return(LINGLONG_ERR("preparation failed")));
     EXPECT_CALL(*repo, activateReference(_, _, _, _)).Times(0);
 
-    auto result = pm->installRef(taskPlaceholder, source.reference, { "binary" }, source.repo);
+    auto downloads =
+      pm->createDownloadSession(taskPlaceholder,
+                                { { tempDir->path(), source, "binary", "commit-1" } });
+    auto result = pm->installRef(taskPlaceholder, source.reference, { "binary" }, downloads);
 
     EXPECT_FALSE(result.has_value());
 }
@@ -513,6 +519,50 @@ TEST_F(PackageManagerTest, InstallRef_EmptyModules_PreparesAndActivatesLocalView
     EXPECT_TRUE(result.has_value());
 }
 
+TEST_F(PackageManagerTest, DownloadJobKeepsTheActionDescriptionAcrossQueues)
+{
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    service::PackageTaskQueue queue(nullptr);
+    QStringList messages;
+    QVariantMap result;
+    auto cleanup = utils::finally::finally([&] {
+        queue.wait();
+    });
+    auto created =
+      queue.addPackageTask([&](service::Task &task) -> linglong::utils::error::Result<void> {
+          std::string message = "Downloading application updates";
+          pm->enqueueDownloadJob(task, {}, message);
+          message = "Planning finished";
+          return LINGLONG_OK;
+      });
+    ASSERT_TRUE(created);
+    QObject::connect(&created->get(),
+                     &service::PackageTask::TaskEvent,
+                     &app,
+                     [&](const QString &event, const QVariantMap &data) {
+                         if (event == "state") {
+                             messages.push_back(data.value("message").toString());
+                         }
+                     });
+    QObject::connect(&created->get(),
+                     &service::PackageTask::TaskFinished,
+                     &app,
+                     [&](const QVariantMap &value) {
+                         result = value;
+                     });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (result.empty() && std::chrono::steady_clock::now() < deadline) {
+        QCoreApplication::processEvents();
+        std::this_thread::yield();
+    }
+    ASSERT_FALSE(result.empty());
+    EXPECT_EQ(result.value("code").toInt(), 0);
+    EXPECT_TRUE(messages.contains("Downloading application updates"));
+    EXPECT_FALSE(messages.contains("Planning finished"));
+}
+
 TEST_F(PackageManagerTest, InstallRef_InstallsAllModules)
 {
     service::Task taskPlaceholder;
@@ -524,8 +574,20 @@ TEST_F(PackageManagerTest, InstallRef_InstallsAllModules)
     develop.info.packageInfoV2Module = "develop";
     view.push_back(std::move(develop));
 
+    auto unrelated = makeRefWithRepoFor("org.example.other");
+    unrelated.repo.name = "other";
+    const std::vector<service::DownloadQueue::Request> requests{
+        { tempDir->path(), unrelated, "binary", "unrelated-commit" },
+        { tempDir->path(), source, "develop", "commit-2" }
+    };
+
     testing::InSequence sequence;
-    EXPECT_CALL(*repo, prepareModules(_, source.reference, ElementsAre("binary", "develop"), _, _))
+    EXPECT_CALL(*repo,
+                prepareModules(_,
+                               source.reference,
+                               ElementsAre("binary", "develop"),
+                               testing::Optional(testing::Field(&v1::Repo::name, "stable")),
+                               _))
       .WillOnce(testing::DoAll(testing::SetArgPointee<4>(view), Return(ok())));
     EXPECT_CALL(*repo,
                 activateReference(source.reference,
@@ -535,8 +597,9 @@ TEST_F(PackageManagerTest, InstallRef_InstallsAllModules)
                                   true))
       .WillOnce(Return(ok()));
 
+    auto downloads = pm->createDownloadSession(taskPlaceholder, requests);
     auto result =
-      pm->installRef(taskPlaceholder, source.reference, { "binary", "develop" }, source.repo);
+      pm->installRef(taskPlaceholder, source.reference, { "binary", "develop" }, downloads);
 
     EXPECT_TRUE(result.has_value());
 }
@@ -825,7 +888,7 @@ TEST_F(PackageManagerTest, NeedToUpgrade_KeepsLocalModulesRegardlessOfPreparatio
 
 TEST_F(PackageManagerTest, Uninstall_WhenGetLayerItemFails_ReturnsError)
 {
-    service::PackageTask taskPlaceholder([](service::Task &) { }, nullptr);
+    service::PackageTask taskPlaceholder;
     repo->onGetLayerItem = [](const package::Reference &, std::string) {
         LINGLONG_TRACE("getLayerItem");
         return LINGLONG_ERR("layer lookup failed for org.example");
@@ -840,7 +903,7 @@ TEST_F(PackageManagerTest, Uninstall_WhenGetLayerItemFails_ReturnsError)
 
 TEST_F(PackageManagerTest, Uninstall_WhenUninstallingNonAppModule_Completes)
 {
-    service::PackageTask taskPlaceholder([](service::Task &) { }, nullptr);
+    service::PackageTask taskPlaceholder;
 
     const auto ref = makeRef();
     std::vector<repo::OSTreeRepo::LayerImport> sources;
@@ -860,7 +923,7 @@ TEST_F(PackageManagerTest, Uninstall_WhenUninstallingNonAppModule_Completes)
     auto result = pm->Uninstall(taskPlaceholder, ref, "binary", false);
 
     EXPECT_TRUE(result.has_value());
-    EXPECT_EQ(taskPlaceholder.state(), linglong::api::types::v1::State::Succeed);
+    EXPECT_FALSE(taskPlaceholder.isTaskDone());
     EXPECT_TRUE(repo->getRefItems(ref).empty());
 }
 

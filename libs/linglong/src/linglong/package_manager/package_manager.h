@@ -13,6 +13,7 @@
 #include "linglong/api/types/v1/UabLayer.hpp"
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/download_queue.h"
 #include "linglong/repo/ostree_repo.h"
 #include "linglong/runtime/container_builder.h"
 #include "linglong/utils/filelock.h"
@@ -45,7 +46,7 @@ public:
                    std::unique_ptr<linglong::runtime::ContainerBuilder> containerBuilder,
                    QObject *parent);
 
-    ~PackageManager() override = default;
+    ~PackageManager() override;
     PackageManager(const PackageManager &) = delete;
     PackageManager(PackageManager &&) = delete;
     auto operator=(const PackageManager &) -> PackageManager & = delete;
@@ -69,11 +70,22 @@ public
                                               const std::string &containerID) noexcept;
     void initDaemonMode(bool peerMode = false) noexcept;
 
-    utils::error::Result<void>
-    installRef(Task &task,
-               const package::Reference &ref,
-               const std::vector<std::string> &modules,
-               const std::optional<api::types::v1::Repo> &remoteRepo = std::nullopt) noexcept;
+    DownloadQueue::Session createDownloadSession(Task &task,
+                                                 std::vector<DownloadQueue::Request> requests);
+    // Missing content requires a request in the operation's download session.
+    utils::error::Result<void> installRef(Task &task,
+                                          const package::Reference &ref,
+                                          const std::vector<std::string> &modules,
+                                          DownloadQueue::Session &downloads) noexcept;
+    // Prepare and activate content already available locally.
+    utils::error::Result<void> installRef(Task &task,
+                                          const package::Reference &ref,
+                                          const std::vector<std::string> &modules) noexcept;
+    utils::error::Result<void> pruneObjects() noexcept;
+    void enqueueDownloadJob(Task &task,
+                            std::vector<DownloadQueue::Request> requests,
+                            std::string message);
+
     // Select the default Ready application version, preferring an Active view.
     utils::error::Result<std::optional<package::Reference>>
     findDefaultAppRef(const package::Reference &targetRef) const noexcept;
@@ -190,6 +202,8 @@ private:
     PackageTaskQueue tasks;
     PackageTaskQueue m_search_queue;
     PackageTaskQueue m_init_run_context_queue;
+    PackageTaskQueue downloadTasks;
+    std::shared_ptr<DownloadQueue> downloads;
 
     std::atomic_bool deferredUninstallScheduled{ false };
     bool daemonModeInitialized{ false };

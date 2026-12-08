@@ -4,6 +4,7 @@
 
 #include "uab_installation.h"
 
+#include "linglong/package_manager/data_monitor.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
@@ -178,17 +179,20 @@ utils::error::Result<void> UabInstallationAction::doAction(PackageTask &task)
         }
     });
 
+    TaskContainer progress(task, { 10, 85, 5 });
+    auto &preparation = progress.next();
     auto ret = preInstall(task);
     if (!ret) {
         return ret;
     }
+    preparation.updateProgress(100);
 
-    ret = install(task);
+    ret = install(task, progress.next());
     if (!ret) {
         return ret;
     }
 
-    return postInstall(task);
+    return postInstall(progress.next());
 }
 
 utils::error::Result<void> UabInstallationAction::preInstall(PackageTask &task)
@@ -202,9 +206,7 @@ utils::error::Result<void> UabInstallationAction::preInstall(PackageTask &task)
         return ret;
     }
 
-    task.updateState(linglong::api::types::v1::State::Processing, "installing uab");
-
-    task.updateProgress(5);
+    task.updateStateMessage("Preparing installation");
 
     return prepareInstall(task, uabLayers);
 }
@@ -308,31 +310,34 @@ utils::error::Result<void> UabInstallationAction::prepareInstall(
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> UabInstallationAction::install(PackageTask &task)
+utils::error::Result<void> UabInstallationAction::install(PackageTask &task, Task &progress)
 {
     LINGLONG_TRACE("uab installation install");
-
-    task.updateProgress(10);
 
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
     }
 
+    // Unpack, install dependencies, import modules, then activate the target.
+    TaskContainer stages(progress, { 15, 40, 25, 5 });
+    auto &unpacking = stages.next();
+    unpacking.updateStateMessage(fmt::format("Unpacking {}", targetRef->toString()));
     auto ret = uabFile->unpack(uabMountPoint);
     if (!ret) {
         return LINGLONG_ERR(ret);
     }
 
-    task.updateProgress(15);
+    unpacking.updateProgress(100);
 
-    return installDistributionModeUAB(task);
+    return installDistributionModeUAB(task, stages);
 }
 
-utils::error::Result<void> UabInstallationAction::postInstall(PackageTask &task)
+utils::error::Result<void> UabInstallationAction::postInstall(Task &task)
 {
     LINGLONG_TRACE("uab installation postInstall");
 
     const auto &newRef = *targetRef;
+    task.updateStateMessage(fmt::format("Finishing {}", newRef.toString()));
 
     if (isApp) {
         auto cleaned = pm.cleanupOtherAppVersions(newRef);
@@ -341,7 +346,8 @@ utils::error::Result<void> UabInstallationAction::postInstall(PackageTask &task)
         }
 
         if (cleaned && *cleaned) {
-            auto pruneRet = options.noAutoPrune.value_or(false) ? repo.prune() : pm.pruneUnused();
+            auto pruneRet =
+              options.noAutoPrune.value_or(false) ? pm.pruneObjects() : pm.pruneUnused();
             if (!pruneRet) {
                 LogE("failed to prune after installing {}: {}",
                      newRef.toString(),
@@ -350,7 +356,8 @@ utils::error::Result<void> UabInstallationAction::postInstall(PackageTask &task)
         }
     }
 
-    task.updateState(linglong::api::types::v1::State::Succeed, "install uab successfully");
+    task.updateProgress(100);
+    task.updateStateMessage("install uab successfully");
 
     return LINGLONG_OK;
 }
@@ -444,31 +451,50 @@ utils::error::Result<void> UabInstallationAction::installUabLayer(
     return LINGLONG_OK;
 }
 
-utils::error::Result<void> UabInstallationAction::installDistributionModeUAB(PackageTask &task)
+utils::error::Result<void>
+UabInstallationAction::installDistributionModeUAB(PackageTask &task, TaskContainer &progress)
 {
     LINGLONG_TRACE("install distribution mode uab");
 
-    for (const auto &group : dependencies) {
-        auto installed = pm.installRef(task, group.ref, group.modules, group.remoteRepo);
-        if (!installed) {
-            return LINGLONG_ERR(installed);
-        }
-
-        runPostInstallHooks(group.ref);
+    auto requests = downloadRequests(dependencies);
+    if (!requests) {
+        return LINGLONG_ERR(requests);
     }
 
-    task.updateProgress(25);
+    auto &dependencyProgress = progress.next();
+    {
+        DataMonitor monitor(task, dependencyProgress, [this] {
+            return getTaskMessage();
+        });
+        auto downloads = pm.createDownloadSession(dependencyProgress, std::move(*requests));
+        for (const auto &group : dependencies) {
+            const auto message = fmt::format("Installing {}", group.ref.toString());
+            setTaskMessage(message);
+            dependencyProgress.updateStateMessage(message);
+
+            auto installed = installGroup(dependencyProgress, group, downloads);
+            if (!installed) {
+                return LINGLONG_ERR(installed);
+            }
+
+            runPostInstallHooks(group.ref);
+        }
+    }
+
+    dependencyProgress.updateProgress(100);
 
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
     }
 
-    auto imported = installUabLayer(task, uabLayers);
+    auto &importing = progress.next();
+    importing.updateStateMessage(fmt::format("Installing {}", targetRef->toString()));
+    auto imported = installUabLayer(importing, uabLayers);
     if (!imported) {
         return LINGLONG_ERR(imported);
     }
 
-    task.updateProgress(80);
+    importing.updateProgress(100);
 
     if (task.isTaskDone()) {
         return LINGLONG_ERR("task was cancelled", utils::error::ErrorCode::Canceled);
@@ -476,12 +502,15 @@ utils::error::Result<void> UabInstallationAction::installDistributionModeUAB(Pac
 
     const auto &newRef = *targetRef;
 
+    auto &activation = progress.next();
+    activation.updateStateMessage(fmt::format("Activating {}", newRef.toString()));
     auto activated = pm.activateRef(newRef, targetView);
     if (!activated) {
         return LINGLONG_ERR(activated);
     }
 
     runPostInstallHooks(newRef);
+    activation.updateProgress(100);
 
     return LINGLONG_OK;
 }

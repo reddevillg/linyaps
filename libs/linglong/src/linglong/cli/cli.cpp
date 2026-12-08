@@ -2324,6 +2324,7 @@ int Cli::install(const InstallOptions &options)
     params.options.skipInteraction = options.confirmOpt;
     params.options.noAutoPrune = options.noAutoPrune;
     params.repo = options.repo;
+    params.downloadOnly = options.downloadOnly;
 
     const std::filesystem::path localPath{ options.appid };
     std::error_code ec;
@@ -2403,7 +2404,9 @@ int Cli::install(const InstallOptions &options)
         return -1;
     }
 
-    updateAM();
+    if (!options.downloadOnly) {
+        updateAM();
+    }
     return 0;
 }
 
@@ -2446,6 +2449,7 @@ int Cli::upgrade(const UpgradeOptions &options)
 
     api::types::v1::PackageManager1UpdateParameters params;
     params.depsOnly = options.depsOnly;
+    params.downloadOnly = options.downloadOnly;
     params.noAutoPrune = options.noAutoPrune;
     for (const auto &ref : toUpgrade) {
         api::types::v1::PackageManager1Package package;
@@ -2471,7 +2475,9 @@ int Cli::upgrade(const UpgradeOptions &options)
         return -1;
     }
 
-    updateAM();
+    if (!options.downloadOnly) {
+        updateAM();
+    }
 
     return 0;
 }

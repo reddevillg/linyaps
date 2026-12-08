@@ -83,7 +83,7 @@ constexpr std::string_view elfVerifyPath = "share/deepin-elf-verify";
 
 struct ostreeUserData
 {
-    guint last_bytes_transferred{ 0 };
+    guint64 last_bytes_transferred{ 0 };
     char *ostree_status{ nullptr };
     service::Task *taskContext{ nullptr };
 
@@ -118,16 +118,17 @@ void progress_changed(OstreeAsyncProgress *progress, gpointer user_data)
                               &data->ostree_status,
                               nullptr);
 
-    if (requested == 0) {
-        return;
+    // report bytes transferred
+    const auto arrived = bytes_transferred - data->last_bytes_transferred;
+    data->last_bytes_transferred = bytes_transferred;
+    if (arrived > 0) {
+        data->taskContext->reportDataArrived(arrived);
     }
 
-    // report bytes transferred
-    data->taskContext->reportDataArrived(bytes_transferred - data->last_bytes_transferred);
-    data->last_bytes_transferred = bytes_transferred;
-
     // report actual fetched and requested data
-    data->taskContext->reportDataHandled(fetched, requested);
+    if (requested > 0) {
+        data->taskContext->reportDataHandled(fetched, requested);
+    }
 }
 
 std::string ostreeRefFromLayerItem(const api::types::v1::RepositoryCacheLayersItem &layer)
@@ -1157,33 +1158,9 @@ utils::error::Result<void> OSTreeRepo::importLayerDirs(const std::vector<LayerIm
         items.push_back(std::move(*item));
     }
 
-    g_autoptr(GError) error = nullptr;
-    if (!ostree_repo_prepare_transaction(ostreeRepo.get(), nullptr, nullptr, &error)) {
-        return LINGLONG_ERR(fmt::format("prepare imported module refs: {}", ptr_view(error)));
-    }
-    transaction.addRollBack([this]() noexcept {
-        g_autoptr(GError) error = nullptr;
-        if (!ostree_repo_abort_transaction(ostreeRepo.get(), nullptr, &error)) {
-            LogE("abort imported module refs: {}", ptr_view(error));
-        }
-    });
-
-    // Publish recoverable module refs only after the entire batch is Ready.
-    for (const auto &item : items) {
-        const auto branch = ostreeRefFromLayerItem(item);
-        ostree_repo_transaction_set_ref(ostreeRepo.get(),
-                                        item.repo.c_str(),
-                                        branch.c_str(),
-                                        item.commit.c_str());
-    }
-
     auto completed = commitLayers(writeLock, std::move(items), view);
     if (!completed) {
         return LINGLONG_ERR(completed);
-    }
-
-    if (!ostree_repo_commit_transaction(ostreeRepo.get(), nullptr, nullptr, &error)) {
-        return LINGLONG_ERR(fmt::format("commit imported module refs: {}", ptr_view(error)));
     }
 
     transaction.commit();
@@ -1310,7 +1287,7 @@ OSTreeRepo::importLayer(const RepositoryWriteLock &writeLock,
                     return LINGLONG_ERR(restored);
                 }
             }
-            return item;
+            return checkoutLayer(writeLock, std::move(item));
         }
 
         item.active = false;
@@ -2335,17 +2312,46 @@ OSTreeRepo::prepareModule(const RepositoryWriteLock &writeLock,
 }
 
 utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteLock &writeLock,
-                                                          service::Task &taskContext,
-                                                          const package::ReferenceWithRepo &refRepo,
+                                                          service::Task &task,
+                                                          const package::ReferenceWithRepo &source,
                                                           const std::string &module) noexcept
 {
-    auto repoName = refRepo.repo.alias.value_or(refRepo.repo.name);
-    auto refCandidates = buildPullRefCandidates(refRepo.reference, module);
-    auto refString = refCandidates.front();
-    LINGLONG_TRACE(fmt::format("download {} from {}", refString, repoName));
+    LINGLONG_TRACE("acquire layer content");
+
     if (!writeLock.owns(repoDir)) {
         return LINGLONG_ERR("cannot lock repository");
     }
+
+    if (layerDownloader) {
+        return layerDownloader(task, source, module);
+    }
+
+    return downloadLayer(repoDir, task, source, module);
+}
+
+utils::error::Result<LayerItem>
+OSTreeRepo::downloadLayer(const std::filesystem::path &root,
+                          service::Task &taskContext,
+                          const package::ReferenceWithRepo &refRepo,
+                          const std::string &module,
+                          const std::string &expectedCommit) noexcept
+{
+    LINGLONG_TRACE("download module objects");
+
+    g_autoptr(GFile) path = g_file_new_for_path((root / "repo").c_str());
+    g_autoptr(OstreeRepo) handle = ostree_repo_new(path);
+    g_autoptr(GError) openError = nullptr;
+    if (!ostree_repo_open(handle, taskContext.cancellable(), &openError)) {
+        return LINGLONG_ERR(
+          fmt::format("cannot open download repository: {}", ptr_view(openError)));
+    }
+
+    // Preserve the caller's event-loop integration. Concurrent download workers provide
+    // their own thread-default main context rather than sharing Qt's default context.
+    auto repoName = refRepo.repo.alias.value_or(refRepo.repo.name);
+    auto refCandidates = buildPullRefCandidates(refRepo.reference, module);
+    auto refString = refCandidates.front();
+    LogD("download {} from {}", refString, repoName);
 
     auto *cancellable = taskContext.cancellable();
 
@@ -2361,11 +2367,10 @@ utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteL
     for (size_t idx = 0; idx < refCandidates.size(); ++idx) {
         refString = refCandidates[idx];
 
-        auto builder = this->initOStreePullOptions(refString);
+        auto builder = initOStreePullOptions(expectedCommit.empty() ? refString : expectedCommit);
         g_autoptr(GVariant) pull_options = g_variant_ref_sink(g_variant_builder_end(&builder));
-        // 这里不能使用g_main_context_push_thread_default，因为会阻塞Qt的事件循环
 
-        auto status = ostree_repo_pull_with_options(this->ostreeRepo.get(),
+        auto status = ostree_repo_pull_with_options(handle,
                                                     repoName.c_str(),
                                                     pull_options,
                                                     progress,
@@ -2376,7 +2381,8 @@ utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteL
             break;
         }
 
-        if (idx + 1 == refCandidates.size() || !shouldFallbackToRuntimeBranch(module, gErr)) {
+        if (!expectedCommit.empty() || idx + 1 == refCandidates.size()
+            || !shouldFallbackToRuntimeBranch(module, gErr)) {
             return LINGLONG_ERR(fmt::format("ostree_repo_pull_with_options {}", ptr_view(gErr)));
         }
 
@@ -2385,6 +2391,7 @@ utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteL
         g_clear_error(&gErr);
 
         g_clear_object(&progress);
+        data.last_bytes_transferred = 0;
         progress = ostree_async_progress_new_and_connect(progress_changed, (void *)&data);
         Q_ASSERT(progress != nullptr);
     }
@@ -2394,12 +2401,13 @@ utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteL
     api::types::v1::RepositoryCacheLayersItem item;
 
     g_clear_error(&gErr);
-    if (ostree_repo_read_commit(this->ostreeRepo.get(),
-                                (repoName + ":" + refString).c_str(),
-                                &layerRootDir,
-                                &commit,
-                                cancellable,
-                                &gErr)
+    if (ostree_repo_read_commit(
+          handle,
+          (expectedCommit.empty() ? repoName + ":" + refString : expectedCommit).c_str(),
+          &layerRootDir,
+          &commit,
+          cancellable,
+          &gErr)
         == 0) {
         return LINGLONG_ERR(fmt::format("ostree_repo_read_commit {}", ptr_view(gErr)));
     }
@@ -2420,8 +2428,10 @@ utils::error::Result<LayerItem> OSTreeRepo::downloadLayer(const RepositoryWriteL
     if (!reference) {
         return LINGLONG_ERR(reference);
     }
-    if (ostreeSpecFromReferenceV2(*reference, std::nullopt, info->packageInfoV2Module)
-        != refString) {
+    if (ostreeSpecFromReferenceV2(*reference, std::nullopt, info->packageInfoV2Module) != refString
+        && !(module == "binary" && info->packageInfoV2Module == "runtime"
+             && ostreeSpecFromReference(*reference, std::nullopt, "binary")
+               == ostreeSpecFromReference(refRepo.reference, std::nullopt, "binary"))) {
         return LINGLONG_ERR(
           fmt::format("downloaded metadata does not match requested branch {}", refString));
     }
@@ -4139,6 +4149,17 @@ utils::error::Result<LayerItem> OSTreeRepo::checkoutLayer(const RepositoryWriteL
 
     if (item.deleted.value_or(false) || item.state == LayerState::Removing || !item.state) {
         return LINGLONG_ERR("layer cannot be installed");
+    }
+
+    g_autoptr(GError) error = nullptr;
+    const auto branch = ostreeRefFromLayerItem(item);
+    if (!ostree_repo_set_ref_immediate(ostreeRepo.get(),
+                                       item.repo.c_str(),
+                                       branch.c_str(),
+                                       item.commit.c_str(),
+                                       nullptr,
+                                       &error)) {
+        return LINGLONG_ERR(fmt::format("cannot retain acquired module ref: {}", ptr_view(error)));
     }
 
     if (needsCheckout(item)) {

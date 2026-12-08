@@ -2058,6 +2058,19 @@ protected:
     std::unique_ptr<MappingCli> cli;
 };
 
+TEST_F(CliTest, DownloadOnlyIsIgnoredForLocalUab)
+{
+    const auto file = tempDir->path() / "app.uab";
+    std::ofstream(file) << "uab placeholder";
+    EXPECT_CALL(*cli, getPkgMan())
+      .WillOnce(Return(makePackageManagerError("package manager unavailable")));
+    EXPECT_CALL(*printer, printErr(_)).WillOnce(Invoke([](const utils::error::Error &error) {
+        EXPECT_THAT(error.message(), HasSubstr("package manager unavailable"));
+    }));
+    EXPECT_EQ(cli->install(cli::InstallOptions{ .appid = file.string(), .downloadOnly = true }),
+              -1);
+}
+
 } // namespace
 
 TEST_F(CliMappingTest, MappingFileCoversRelativeHomeOutsideAndSymlinks)

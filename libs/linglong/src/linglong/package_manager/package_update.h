@@ -25,7 +25,8 @@ public:
            bool depsOnly,
            bool noAutoPrune,
            PackageManager &pm,
-           repo::OSTreeRepo &repo);
+           repo::OSTreeRepo &repo,
+           bool downloadOnly = false);
 
     virtual ~PackageUpdateAction() = default;
 
@@ -33,21 +34,25 @@ public:
     virtual utils::error::Result<void> doAction(PackageTask &task) override;
 
 protected:
-    virtual utils::error::Result<void> update(PackageTask &task);
+    // Normal updates are applied immediately; download-only updates return requests to enqueue.
+    virtual utils::error::Result<std::vector<DownloadQueue::Request>>
+    update(PackageTask &task, const std::vector<api::types::v1::PackageInfoV2> &apps);
     virtual utils::error::Result<void> postUpdate(Task &task);
 
 private:
+    utils::error::Result<std::vector<api::types::v1::PackageInfoV2>> selectApps();
+
     using RefsToInstall = std::vector<RefToInstall>;
 
     PackageUpdateAction(std::vector<api::types::v1::PackageManager1Package> toUpgrade,
                         bool depsOnly,
                         bool noAutoPrune,
                         PackageManager &pm,
-                        repo::OSTreeRepo &repo);
+                        repo::OSTreeRepo &repo,
+                        bool downloadOnly);
 
-    utils::error::Result<void> updateApp(Task &task,
-                                         const api::types::v1::PackageInfoV2 &app,
-                                         bool depsOnly);
+    utils::error::Result<std::vector<DownloadQueue::Request>>
+    updateApp(PackageTask &task, const api::types::v1::PackageInfoV2 &app);
     utils::error::Result<std::optional<RefToInstall>>
     gatherRefToUpdate(const package::FuzzyReference &fuzzyRef,
                       std::optional<package::Reference> &local,
@@ -64,12 +69,8 @@ private:
     std::vector<api::types::v1::PackageManager1Package> toUpgrade;
     bool depsOnly;
     bool noAutoPrune;
+    const bool downloadOnly;
 
-    bool prepared = false;
-    std::vector<api::types::v1::PackageInfoV2> appsToUpgrade;
-    uint64_t taskTotalSize;
-    uint64_t taskNeededSize;
-    uint64_t taskFetchedSize;
     bool repositoryChanged = false;
 };
 

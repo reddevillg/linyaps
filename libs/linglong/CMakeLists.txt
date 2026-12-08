@@ -77,6 +77,8 @@ pfl_add_library(
   src/linglong/package_manager/action.h
   src/linglong/package_manager/data_monitor.cpp
   src/linglong/package_manager/data_monitor.h
+  src/linglong/package_manager/download_queue.cpp
+  src/linglong/package_manager/download_queue.h
   src/linglong/package_manager/package_manager.cpp
   src/linglong/package_manager/package_manager.h
   src/linglong/package_manager/package_task.cpp

@@ -135,6 +135,17 @@ public:
                    const std::optional<api::types::v1::Repo> &remoteRepo = std::nullopt,
                    LayerView *view = nullptr) noexcept;
 
+    using LayerDownloader = std::function<utils::error::Result<LayerItem>(
+      service::Task &, const package::ReferenceWithRepo &, const std::string &)>;
+
+    void setLayerDownloader(LayerDownloader acquire) { layerDownloader = std::move(acquire); }
+
+    static utils::error::Result<LayerItem> downloadLayer(const std::filesystem::path &root,
+                                                         service::Task &task,
+                                                         const package::ReferenceWithRepo &source,
+                                                         const std::string &module,
+                                                         const std::string &commit = {}) noexcept;
+
     [[nodiscard]] virtual utils::error::Result<package::Reference> clearReferenceLocal(
       const package::FuzzyReference &fuzzyRef, bool semanticMatching = false) const noexcept;
 
@@ -341,6 +352,7 @@ private:
 
     std::unique_ptr<OstreeRepo, OstreeRepoDeleter> ostreeRepo = nullptr;
     std::filesystem::path repoDir;
+    LayerDownloader layerDownloader;
     std::unique_ptr<linglong::repo::RepoCache> cache{ nullptr };
 
     std::vector<LayerItem> queryLocalLayers(const repoCacheQuery &query,
@@ -376,7 +388,7 @@ private:
                                                 const std::vector<LayerView> &views) noexcept;
     utils::error::Result<std::vector<guint64>> getCommitSize(const std::string &remote,
                                                              const std::string &refString) noexcept;
-    GVariantBuilder initOStreePullOptions(const std::string &ref) noexcept;
+    static GVariantBuilder initOStreePullOptions(const std::string &ref) noexcept;
 
 protected:
     explicit OSTreeRepo(std::filesystem::path path) noexcept;

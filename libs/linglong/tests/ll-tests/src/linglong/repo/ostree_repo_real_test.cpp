@@ -14,6 +14,7 @@
 #include "linglong/package/fuzzy_reference.h"
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/reference.h"
+#include "linglong/package_manager/data_monitor.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/package_manager/package_task.h"
 #include "linglong/package_manager/package_update.h"
@@ -329,9 +330,10 @@ private:
     fs::path lockPath;
 };
 
-void uninstallOverPeer(service::PackageManager &manager,
+void operationOverPeer(service::PackageManager &manager,
                        const fs::path &socketPath,
-                       const api::types::v1::PackageManager1UninstallParameters &params,
+                       const QString &method,
+                       const QVariantMap &params,
                        QVariantMap &result)
 {
     auto waitUntil = [](auto predicate) {
@@ -344,7 +346,9 @@ void uninstallOverPeer(service::PackageManager &manager,
     };
 
     manager.initDaemonMode(true);
-    new adaptors::package_manger::PackageManager1(&manager);
+    if (!manager.findChild<adaptors::package_manger::PackageManager1 *>()) {
+        new adaptors::package_manger::PackageManager1(&manager);
+    }
     QDBusServer server(QString::fromStdString("unix:path=" + socketPath.string()));
     ASSERT_TRUE(server.isConnected());
     const QString managerPath = "/org/deepin/linglong/PackageManager1";
@@ -364,8 +368,8 @@ void uninstallOverPeer(service::PackageManager &manager,
     auto message = QDBusMessage::createMethodCall({},
                                                   managerPath,
                                                   "org.deepin.linglong.PackageManager1",
-                                                  "Uninstall");
-    message.setArguments({ common::serialize::toQVariantMap(params) });
+                                                  method);
+    message.setArguments({ params });
     auto call = client.asyncCall(message, 5000);
     ASSERT_TRUE(waitUntil([&] {
         return call.isFinished();
@@ -390,6 +394,263 @@ void uninstallOverPeer(service::PackageManager &manager,
     ASSERT_TRUE(waitUntil([&] {
         return !result.empty();
     }));
+}
+
+void uninstallOverPeer(service::PackageManager &manager,
+                       const fs::path &socketPath,
+                       const api::types::v1::PackageManager1UninstallParameters &params,
+                       QVariantMap &result)
+{
+    operationOverPeer(manager,
+                      socketPath,
+                      "Uninstall",
+                      common::serialize::toQVariantMap(params),
+                      result);
+}
+
+class PlannedRemoteRepo : public OSTreeRepo
+{
+public:
+    PlannedRemoteRepo(const fs::path &root, Repo remote, LayerItem layer)
+        : OSTreeRepo(root)
+        , remote(std::move(remote))
+        , layer(std::move(layer))
+    {
+    }
+
+    using OSTreeRepo::openExisting;
+
+    int metadataFetches{ 0 };
+
+    utils::error::Result<RemotePackages> matchRemoteByPriority(
+      const FuzzyReference &, const std::optional<Repo> &) const noexcept override
+    {
+        RemotePackages candidates;
+        candidates.addPackages(remote, { layer.info });
+        return candidates;
+    }
+
+    utils::error::Result<RefMetaData> fetchRefMetaData(const package::ReferenceWithRepo &,
+                                                       const std::string &,
+                                                       bool) noexcept override
+    {
+        ++metadataFetches;
+        return RefMetaData(layer.commit, nlohmann::json(layer.info).dump());
+    }
+
+private:
+    Repo remote;
+    LayerItem layer;
+};
+
+TEST_F(RealRepoTest, InstallRefRejectsMissingPreparedModuleWithoutResolvingNewMetadata)
+{
+    const auto binary = repo->getLayerItem(*runtimeRef).value();
+    const auto active = repo->getActiveView(*runtimeRef);
+    const auto config = repo->getConfig();
+    repo.reset();
+    auto owner = std::make_unique<PlannedRemoteRepo>(repoRoot, config.repos.front(), binary);
+    ASSERT_TRUE(owner->openExisting(config));
+    auto *repository = owner.get();
+    ImportPackageManager manager(std::move(owner), tempDir->path() / "running.lock");
+    const std::vector<service::DownloadQueue::Request> requests{
+        { repoRoot, { config.repos.front(), *runtimeRef }, "binary", binary.commit }
+    };
+
+    service::Task task;
+    auto downloads = manager.createDownloadSession(task, requests);
+    auto installed = manager.installRef(task, *runtimeRef, { "binary", "develop" }, downloads);
+    ASSERT_FALSE(installed);
+    EXPECT_THAT(installed.error().message(),
+                testing::HasSubstr("missing prepared download request"));
+    EXPECT_EQ(repository->metadataFetches, 0);
+    EXPECT_FALSE(repository->getLayerItem(*runtimeRef, "develop"));
+    EXPECT_EQ(nlohmann::json(repository->getActiveView(*runtimeRef)), nlohmann::json(active));
+}
+
+TEST_F(RealRepoTest, InstallRefReportsProgressThroughItsTask)
+{
+    const auto original = repo->getLayerItem(*runtimeRef).value();
+    openDownloadRepo();
+    const auto remote = repo->getConfig().repos.front();
+    auto *repository = repo.get();
+    ImportPackageManager manager(std::move(repo), tempDir->path() / "running.lock");
+    const std::vector<service::DownloadQueue::Request> requests{
+        { repoRoot, { remote, *runtimeRef }, "binary", original.commit, 100 }
+    };
+    service::PackageTask task;
+    service::DataMonitor monitor(task, [] {
+        return "Installing runtime";
+    });
+    auto downloads = manager.createDownloadSession(task, requests);
+
+    auto installed = manager.installRef(task, *runtimeRef, { "binary" }, downloads);
+    ASSERT_TRUE(installed) << installed.error().message();
+    EXPECT_DOUBLE_EQ(task.percentage(), 99);
+    EXPECT_TRUE(repository->hasActiveView(*runtimeRef));
+}
+
+TEST_F(RealRepoTest, SequentialInstallRefsShareTheOperationsDownloadProgress)
+{
+    const auto otherRef =
+      importLayer("org.example.base", "1.0.0", "runtime", "binary", { "files/usr/lib/libbase.so" });
+    ASSERT_TRUE(otherRef);
+    const auto runtime = repo->getLayerItem(*runtimeRef).value();
+    const auto base = repo->getLayerItem(*otherRef).value();
+    openDownloadRepo();
+    const auto remote = repo->getConfig().repos.front();
+    auto *repository = repo.get();
+    ImportPackageManager manager(std::move(repo), tempDir->path() / "running.lock");
+    service::PackageTask task;
+    service::DataMonitor monitor(task, [] {
+        return "Installing dependencies";
+    });
+    auto downloads = manager.createDownloadSession(
+      task,
+      { { repoRoot, { remote, *runtimeRef }, "binary", runtime.commit, 100 },
+        { repoRoot, { remote, *otherRef }, "binary", base.commit, 200 } });
+
+    auto installed = manager.installRef(task, *runtimeRef, { "binary" }, downloads);
+    ASSERT_TRUE(installed) << installed.error().message();
+    EXPECT_DOUBLE_EQ(task.percentage(), 33);
+    EXPECT_TRUE(repository->hasActiveView(*runtimeRef));
+    EXPECT_FALSE(repository->getLayerItem(*otherRef));
+
+    installed = manager.installRef(task, *otherRef, { "binary" }, downloads);
+    ASSERT_TRUE(installed) << installed.error().message();
+    EXPECT_DOUBLE_EQ(task.percentage(), 99);
+    EXPECT_TRUE(repository->hasActiveView(*otherRef));
+}
+
+TEST_F(RealRepoTest, DownloadOnlyKeepsObjectsUninstalledThenNormalInstallActivatesThem)
+{
+    int argc = 0;
+    QCoreApplication application(argc, nullptr);
+    auto original = repo->getLayerItem(*runtimeRef);
+    ASSERT_TRUE(original);
+    openDownloadRepo();
+    auto config = repo->getConfig();
+    repo.reset();
+    auto consumer = std::make_unique<PlannedRemoteRepo>(repoRoot, config.repos.front(), *original);
+    ASSERT_TRUE(consumer->openExisting(config));
+    auto *installed = consumer.get();
+    {
+        ImportPackageManager manager(std::move(consumer), tempDir->path() / "running.lock");
+        auto params = api::types::v1::PackageManager1InstallParameters{
+            .downloadOnly = true,
+            .options = {},
+            .package = { .channel = runtimeRef->channel,
+                         .id = runtimeRef->id,
+                         .modules = std::vector<std::string>{ "binary" },
+                         .version = runtimeRef->version.toString() }
+        };
+        QVariantMap result;
+        operationOverPeer(manager,
+                          tempDir->path() / "download.socket",
+                          "Install",
+                          common::serialize::toQVariantMap(params),
+                          result);
+        ASSERT_TRUE(result.contains("code"));
+        ASSERT_EQ(result.value("code").toInt(), 0)
+          << result.value("message").toString().toStdString();
+        EXPECT_TRUE(installed->listLayerItem()->empty());
+        EXPECT_FALSE(installed->hasActiveView(*runtimeRef));
+        EXPECT_FALSE(fs::exists(repoRoot / "layers" / original->commit));
+        g_autoptr(GFile) path = g_file_new_for_path((repoRoot / "repo").c_str());
+        g_autoptr(OstreeRepo) raw = ostree_repo_new(path);
+        ASSERT_TRUE(ostree_repo_open(raw, nullptr, nullptr));
+        gboolean exists = false;
+        ASSERT_TRUE(ostree_repo_has_object(raw,
+                                           OSTREE_OBJECT_TYPE_COMMIT,
+                                           original->commit.c_str(),
+                                           &exists,
+                                           nullptr,
+                                           nullptr));
+        EXPECT_TRUE(exists);
+
+        params.downloadOnly = false;
+        params.options.skipInteraction = true;
+        result.clear();
+        operationOverPeer(manager,
+                          tempDir->path() / "install.socket",
+                          "Install",
+                          common::serialize::toQVariantMap(params),
+                          result);
+        ASSERT_EQ(result.value("code").toInt(), 0)
+          << result.value("message").toString().toStdString();
+        auto layer = installed->getLayerItem(*runtimeRef);
+        ASSERT_TRUE(layer);
+        EXPECT_EQ(layer->commit, original->commit);
+        EXPECT_TRUE(isReady(*layer));
+        EXPECT_TRUE(installed->hasActiveView(*runtimeRef));
+    }
+    // A checksum download must regain the regular module ref when installed, so recovery works.
+    ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
+    auto recovered = OSTreeRepo::loadOrCreate(repoRoot, config);
+    ASSERT_TRUE(recovered) << recovered.error().message();
+    EXPECT_EQ((*recovered)->getLayerItem(*runtimeRef)->commit, original->commit);
+}
+
+TEST_F(RealRepoTest, ConcurrentObjectDownloadsDoNotRegisterOrCheckoutLayers)
+{
+    const auto app = repo->getLayerItem(*appRef).value();
+    const auto runtime = repo->getLayerItem(*runtimeRef).value();
+    openDownloadRepo();
+    const auto remote = repo->getConfig().repos.front();
+    service::DownloadQueue queue(2);
+    service::Task appTask;
+    service::Task runtimeTask;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    auto first = std::async(std::launch::async, [&] {
+        gate.wait();
+        return queue.download(
+          appTask,
+          service::DownloadQueue::Request{ repoRoot, { remote, *appRef }, "binary", app.commit });
+    });
+    auto second = std::async(std::launch::async, [&] {
+        gate.wait();
+        return queue.download(runtimeTask,
+                              service::DownloadQueue::Request{ repoRoot,
+                                                               { remote, *runtimeRef },
+                                                               "binary",
+                                                               runtime.commit });
+    });
+    release.set_value();
+    auto appResult = first.get();
+    auto runtimeResult = second.get();
+    ASSERT_TRUE(appResult) << appResult.error().message();
+    ASSERT_TRUE(runtimeResult) << runtimeResult.error().message();
+    EXPECT_EQ(appResult->commit, app.commit);
+    EXPECT_EQ(runtimeResult->commit, runtime.commit);
+    EXPECT_TRUE(repo->listLayerItem()->empty());
+    EXPECT_FALSE(fs::exists(repoRoot / "layers" / app.commit));
+    EXPECT_FALSE(fs::exists(repoRoot / "layers" / runtime.commit));
+}
+
+TEST_F(RealRepoTest, DownloadOnlyAlreadyInstalledContentSucceedsWithoutChangingItsView)
+{
+    int argc = 0;
+    QCoreApplication application(argc, nullptr);
+    const auto before = repo->getActiveView(*runtimeRef);
+    auto *installed = repo.get();
+    ImportPackageManager manager(std::move(repo), tempDir->path() / "running.lock");
+    const auto params = api::types::v1::PackageManager1InstallParameters{
+        .downloadOnly = true,
+        .options = {},
+        .package = { .channel = runtimeRef->channel,
+                     .id = runtimeRef->id,
+                     .modules = std::vector<std::string>{ "binary" },
+                     .version = runtimeRef->version.toString() }
+    };
+    QVariantMap result;
+    operationOverPeer(manager,
+                      tempDir->path() / "download.socket",
+                      "Install",
+                      common::serialize::toQVariantMap(params),
+                      result);
+    ASSERT_EQ(result.value("code").toInt(), 0) << result.value("message").toString().toStdString();
+    EXPECT_EQ(nlohmann::json(installed->getActiveView(*runtimeRef)), nlohmann::json(before));
 }
 
 TEST_F(RealRepoTest, UninstallRequestRemovesEveryCommitOfTheSelectedReference)
@@ -652,7 +913,7 @@ TEST_F(RealRepoTest, ModuleBatchPublishesOnlyAfterEveryExportSucceeds)
     EXPECT_TRUE(fs::exists(merged->path() / "files/develop"));
 }
 
-TEST_F(RealRepoTest, ReplacementKeepsOldReadyAndRefsUntilTheWholeBatchIsPrepared)
+TEST_F(RealRepoTest, ReplacementUpdatesRefsBeforeReadyAndKeepsTheOldActiveView)
 {
     auto sources = moduleSources(*appRef, { "binary", "develop", "locale" });
     LayerView initial;
@@ -669,7 +930,14 @@ TEST_F(RealRepoTest, ReplacementKeepsOldReadyAndRefsUntilTheWholeBatchIsPrepared
 
     EXPECT_FALSE(repo->importLayerDirs(sources));
     EXPECT_EQ(repo->getLayerItem(*appRef)->commit, oldBinary.commit);
-    EXPECT_EQ(resolveOstreeRef(oldBinary), oldBinary.commit);
+    const auto layers = repo->getRefItems(*appRef);
+    const auto pendingMain = std::find_if(layers.begin(), layers.end(), [&](const auto &item) {
+        return item.info.packageInfoV2Module == "binary" && item.state == LayerState::Merging
+          && !item.deleted.value_or(false);
+    });
+    ASSERT_NE(pendingMain, layers.end());
+    EXPECT_EQ(pendingMain->state, LayerState::Merging);
+    EXPECT_EQ(resolveOstreeRef(oldBinary), pendingMain->commit);
     EXPECT_EQ(repo->getMergedModuleDir(*appRef)->path(), oldView);
     EXPECT_TRUE(repo->hasActiveView(*appRef));
     EXPECT_FALSE(fs::exists(oldView / "files/new-generation"));
@@ -680,7 +948,7 @@ TEST_F(RealRepoTest, ReplacementKeepsOldReadyAndRefsUntilTheWholeBatchIsPrepared
     auto reopened = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(reopened);
     repo = std::move(*reopened);
-    EXPECT_EQ(resolveOstreeRef(oldBinary), oldBinary.commit);
+    EXPECT_EQ(resolveOstreeRef(oldBinary), pendingMain->commit);
     LayerView target;
     ASSERT_TRUE(repo->importLayerDirs(sources, &target));
     EXPECT_EQ(repo->getLayerItem(*appRef)->commit, oldBinary.commit);
@@ -903,6 +1171,35 @@ TEST_F(RealRepoTest, ImportBatchReplacesReadyModulesWithCurrentInput)
         EXPECT_TRUE(fs::exists(repoRoot / "layers" / old.commit));
         EXPECT_TRUE(fs::exists(repoRoot / "layers" / current->commit / "files/replacement"));
     }
+}
+
+TEST_F(RealRepoTest, DirectDownloadWorksWithoutSharedProgressAdapter)
+{
+    const auto original = repo->getLayerItem(*runtimeRef).value();
+    const auto branch =
+      "stable/" + runtimeRef->id + "/" + runtimeRef->version.toString() + "/x86_64/binary";
+    setOstreeRef(branch, original.commit.c_str());
+    openDownloadRepo();
+    service::PackageTask task;
+    service::DataMonitor monitor(task, [] {
+        return "Downloading runtime";
+    });
+    unsigned int aggregateEvents = 0;
+    QObject::connect(&task,
+                     &service::PackageTask::DataProgressChanged,
+                     [&](qulonglong, qulonglong) {
+                         ++aggregateEvents;
+                     });
+
+    auto installed =
+      repo->prepareModules(task, *runtimeRef, { "binary" }, repo->getConfig().repos.front());
+    ASSERT_TRUE(installed) << installed.error().message();
+    monitor.stop();
+    // Local file pulls need not emit network traffic, and direct callers need no adapter.
+    EXPECT_EQ(aggregateEvents, 0);
+    EXPECT_DOUBLE_EQ(monitor.getCurrentSpeed(), 0);
+    EXPECT_DOUBLE_EQ(task.percentage(), 0);
+    EXPECT_TRUE(isReady(*repo->getLayerItem(*runtimeRef)));
 }
 
 TEST_F(RealRepoTest, DownloadedBranchRetainsCommitWhenRecordingTheLayerFails)
@@ -1501,7 +1798,7 @@ TEST_F(RealRepoTest, ReinstallRepairsTheCompleteActiveViewWithoutAddingOtherRead
                                              *repository,
                                              { .noAutoPrune = true, .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_TRUE(repository->hasViewDirectory(*appRef, active));
@@ -1544,7 +1841,7 @@ TEST_F(RealRepoTest, ReinstallBuildsAReadyViewWithoutAnActiveOrMergedRecord)
                                              *repository,
                                              { .noAutoPrune = true, .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_TRUE(repository->hasViewDirectory(*appRef, view));
@@ -1575,7 +1872,7 @@ TEST_F(RealRepoTest, InstallingANewerVersionInheritsModulesFromAMissingActiveMer
                                              *repository,
                                              { .noAutoPrune = true, .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_EQ(repository->getActiveView(newer).size(), 2);
@@ -1612,8 +1909,7 @@ TEST_F(RealRepoTest, SameVersionUpdateRepairsAMissingActiveMerge)
     const auto &group = selected->value();
     EXPECT_THAT(group.second, testing::UnorderedElementsAre("binary", "develop"));
     service::Task task;
-    auto installed =
-      manager.installRef(task, group.first.reference, group.second, group.first.repo);
+    auto installed = manager.installRef(task, group.first.reference, group.second);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_TRUE(repository->hasViewDirectory(*runtimeRef, active));
     EXPECT_EQ(repository->getMergedModuleDir(*runtimeRef)->path(), directory);
@@ -1648,7 +1944,7 @@ TEST_F(RealRepoTest, PublicationRetryCleansUpThePreviousVersionAndItsExclusiveEn
                                                  *repository,
                                                  { .noAutoPrune = true, .skipInteraction = true },
                                                  std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         return action->doAction(task);
     };
 
@@ -1733,7 +2029,7 @@ TEST_F(RealRepoTest, MissingInheritedModulesDoNotRequireARemoteTargetForLocalCon
                                              *repository,
                                              { .noAutoPrune = true, .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_TRUE(repository->isReferenceActive(*newer));
@@ -1782,7 +2078,7 @@ TEST_F(RealRepoTest, PendingLocalModulesResumeWithoutRemoteLookupAndRunHooks)
           *repository,
           {},
           std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         auto installed = action->doAction(task);
         ASSERT_TRUE(installed) << installed.error().message();
         const auto restored = repository->getLayerItem(*runtimeRef, "develop");
@@ -1822,7 +2118,7 @@ TEST_F(RealRepoTest, RepeatingActiveModulesDoesNotActivateUnrequestedReadyModule
                                                  *repository,
                                                  { .skipInteraction = true },
                                                  std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         auto installed = action->doAction(task);
         ASSERT_FALSE(installed);
         EXPECT_EQ(installed.error().code(),
@@ -1839,7 +2135,7 @@ TEST_F(RealRepoTest, RepeatingActiveModulesDoesNotActivateUnrequestedReadyModule
                                              *repository,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
     EXPECT_EQ(repository->getDefaultView(*appRef).size(), 3);
@@ -1893,7 +2189,7 @@ TEST_F(RealRepoTest, UpgradeInheritsOnlyActiveModulesAndSkipsUnavailableInherite
                                              *repository,
                                              { .noAutoPrune = true, .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
 
@@ -1935,7 +2231,7 @@ TEST_F(RealRepoTest, ReadyExtraModulesWithoutActiveExtendTheDefaultView)
                                              *repository,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
 
@@ -1965,7 +2261,7 @@ TEST_F(RealRepoTest, ReadyDefaultViewWithoutActiveIsActivatedByInstallingTheMain
                                              *repository,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
 
@@ -2003,7 +2299,7 @@ TEST_F(RealRepoTest, ReadyFallbackViewIsNotMistakenForTheActiveView)
                                              *repository,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_TRUE(installed) << installed.error().message();
 
@@ -2037,7 +2333,7 @@ TEST_F(RealRepoTest, ExtraModulesRejectNonDefaultReadyVersionsWithAndWithoutActi
               *repository,
               { .force = force, .skipInteraction = true },
               std::nullopt);
-            service::PackageTask task({});
+            service::PackageTask task;
             auto installed = action->doAction(task);
             ASSERT_FALSE(installed);
             EXPECT_EQ(installed.error().code(),
@@ -2116,10 +2412,10 @@ TEST_F(RealRepoTest, UpdateRetriesActivationAfterPublicationFailure)
     ImportPackageManager manager(std::move(owner), repoRoot / "running.lock");
     auto action = service::PackageUpdateAction::create({}, false, true, manager, *repository);
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     auto updated = action->doAction(task);
     ASSERT_TRUE(updated) << updated.error().message();
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
     EXPECT_TRUE(repository->hasActiveView(target))
       << "update reports success without retrying the failed publication";
 }
@@ -2163,7 +2459,7 @@ TEST_F(RealRepoTest, UpgradeUpdatesDependenciesWhenTheAppIsOnlyInstalledLocally)
     auto action = service::PackageUpdateAction::create({}, false, true, manager, *repository);
     ASSERT_TRUE(action->prepare());
 
-    service::PackageTask task({});
+    service::PackageTask task;
     const auto updated = action->doAction(task);
     ASSERT_TRUE(updated) << updated.error().message();
     EXPECT_TRUE(repository->hasActiveView(*newerBase));
@@ -2205,10 +2501,10 @@ TEST_F(RealRepoTest, UpdateCompletesLocallyPendingModulesMissingFromRemote)
     ImportPackageManager manager(std::move(owner), repoRoot / "running.lock");
     auto action = service::PackageUpdateAction::create({}, false, true, manager, *repository);
     ASSERT_TRUE(action->prepare());
-    service::PackageTask task({});
+    service::PackageTask task;
     auto updated = action->doAction(task);
     ASSERT_TRUE(updated) << updated.error().message();
-    EXPECT_EQ(task.state(), api::types::v1::State::Succeed);
+    EXPECT_FALSE(task.isTaskDone());
     EXPECT_EQ(repository->getLayerItem(target, "locale")->state, LayerState::Ready);
     const auto active = repository->getActiveView(target);
     ASSERT_EQ(active.size(), 2);
@@ -2846,7 +3142,7 @@ TEST_F(RealRepoTest, NonAppExtraModulesCanBeInstalledOnAnyReadyVersion)
                                                  *repository,
                                                  {},
                                                  std::nullopt);
-        service::PackageTask task({});
+        service::PackageTask task;
         ASSERT_TRUE(action->prepare());
         auto installed = action->doAction(task);
         ASSERT_TRUE(installed) << installed.error().message();
@@ -3520,7 +3816,7 @@ TEST_F(RealRepoTest, LegacyMigrationRestoresRecordedDefaultsWithMissingMergedDir
                                              *repository,
                                              { .skipInteraction = true },
                                              std::nullopt);
-    service::PackageTask task({});
+    service::PackageTask task;
     auto installed = action->doAction(task);
     ASSERT_FALSE(installed);
     EXPECT_EQ(installed.error().code(),
@@ -4729,7 +5025,28 @@ TEST_F(RealRepoTest, ReimportRepairsMissingModuleRef)
     EXPECT_EQ(resolveOstreeRef(prepared.front()), prepared.front().commit);
 }
 
-TEST_F(RealRepoTest, ImportReportsRefWriteFailureAndCanRetryReadyModules)
+TEST_F(RealRepoTest, ReusedReadyModuleUpdatesRefBeforeALaterModuleFails)
+{
+    ASSERT_TRUE(repo->activateReference(*appRef));
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto deployedAt = fs::last_write_time(repoRoot / "layers" / original.commit);
+    LayerView replacement;
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "binary" }), &replacement));
+    ASSERT_EQ(replacement.size(), 1);
+    ASSERT_NE(replacement.front().commit, original.commit);
+    ASSERT_EQ(resolveOstreeRef(original), replacement.front().commit);
+
+    service::Task task;
+    auto prepared = repo->prepareModules(task, *appRef, { "binary", "develop" });
+    ASSERT_FALSE(prepared);
+    EXPECT_THAT(prepared.error().message(),
+                testing::HasSubstr("no remote repository was provided"));
+    EXPECT_EQ(resolveOstreeRef(original), original.commit);
+    EXPECT_EQ(repo->getLayerItem(*appRef)->commit, original.commit);
+    EXPECT_EQ(fs::last_write_time(repoRoot / "layers" / original.commit), deployedAt);
+}
+
+TEST_F(RealRepoTest, ImportRefWriteFailureLeavesCheckingOutAndCanRetry)
 {
     const auto ref = Reference::parse("stable:org.example.refwrite/1.0.0/x86_64").value();
     const auto sources = moduleSources(ref, { "binary", "develop" });
@@ -4739,12 +5056,20 @@ TEST_F(RealRepoTest, ImportReportsRefWriteFailureAndCanRetryReadyModules)
 
     EXPECT_FALSE(repo->importLayerDirs(sources));
     const auto prepared = repo->getRefItems(ref);
-    ASSERT_EQ(prepared.size(), 2);
-    for (const auto &item : prepared) {
-        EXPECT_TRUE(isReady(item));
-    }
+    ASSERT_EQ(prepared.size(), 1);
+    EXPECT_EQ(prepared.front().state, LayerState::CheckingOut);
+    EXPECT_FALSE(isReady(prepared.front()));
+    EXPECT_FALSE(fs::exists(repoRoot / "layers" / prepared.front().commit));
 
     ASSERT_TRUE(fs::remove(blocker));
+    service::Task task;
+    LayerView resumed;
+    ASSERT_TRUE(repo->prepareModules(task, ref, { "binary" }, std::nullopt, &resumed));
+    ASSERT_EQ(resumed.size(), 1);
+    EXPECT_EQ(resumed.front().commit, prepared.front().commit);
+    EXPECT_TRUE(isReady(resumed.front()));
+    EXPECT_EQ(resolveOstreeRef(resumed.front()), resumed.front().commit);
+
     LayerView retried;
     auto result = repo->importLayerDirs(sources, &retried);
     ASSERT_TRUE(result) << result.error().message();
@@ -5019,7 +5344,9 @@ TEST_F(RealRepoTest, ImportExtraModulesWithoutPrimaryRemainsPendingUntilRetried)
         ASSERT_FALSE(pending.empty());
         for (const auto &item : pending) {
             EXPECT_NE(item.state, LayerState::Ready);
-            EXPECT_TRUE(resolveOstreeRef(item).empty());
+            if (!item.deleted.value_or(false)) {
+                EXPECT_EQ(resolveOstreeRef(item), item.commit);
+            }
         }
         EXPECT_TRUE(repo->getModuleList(ref).empty());
         EXPECT_FALSE(repo->getLayerItem(ref));

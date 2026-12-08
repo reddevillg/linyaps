@@ -134,7 +134,7 @@ utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &ref
         return repo.activateReference(ref, std::nullopt, {}, false);
     }
 
-    service::PackageTask tmpTask({});
+    service::PackageTask tmpTask;
     auto partChanged = [&ref, module](const uint fetched, const uint requested) {
         auto percentage = (uint)((((double)fetched) / requested) * 100);
         auto progress = fmt::format("({}/{} {}%)", fetched, requested, percentage);

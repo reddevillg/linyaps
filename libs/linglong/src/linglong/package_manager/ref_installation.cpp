@@ -7,12 +7,9 @@
 #include "linglong/package_manager/data_monitor.h"
 #include "linglong/package_manager/package_manager.h"
 #include "linglong/repo/ostree_repo.h"
-#include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 
 #include <algorithm>
-#include <chrono>
-#include <thread>
 
 namespace linglong::service {
 
@@ -22,10 +19,16 @@ RefInstallationAction::create(package::FuzzyReference fuzzyRef,
                               PackageManager &pm,
                               repo::OSTreeRepo &repo,
                               api::types::v1::CommonOptions opts,
-                              std::optional<std::string> repoAlias)
+                              std::optional<std::string> repoAlias,
+                              bool downloadOnly)
 {
-    auto p =
-      new RefInstallationAction(fuzzyRef, modules, pm, repo, std::move(opts), std::move(repoAlias));
+    auto p = new RefInstallationAction(fuzzyRef,
+                                       modules,
+                                       pm,
+                                       repo,
+                                       std::move(opts),
+                                       std::move(repoAlias),
+                                       downloadOnly);
     return std::shared_ptr<RefInstallationAction>(p);
 }
 
@@ -56,14 +59,13 @@ RefInstallationAction::RefInstallationAction(package::FuzzyReference fuzzyRef,
                                              PackageManager &pm,
                                              repo::OSTreeRepo &repo,
                                              api::types::v1::CommonOptions opts,
-                                             std::optional<std::string> repoAlias)
+                                             std::optional<std::string> repoAlias,
+                                             bool downloadOnly)
     : Action(pm, repo, opts)
     , fuzzyRef(std::move(fuzzyRef))
     , modules(std::move(modules))
     , repoAlias(std::move(repoAlias))
-    , taskTotalSize(0)
-    , taskNeededSize(0)
-    , taskFetchedSize(0)
+    , downloadOnly(downloadOnly)
 {
     setTaskName(fmt::format("Install {}", this->fuzzyRef.toString()));
 }
@@ -73,37 +75,38 @@ utils::error::Result<void> RefInstallationAction::doAction(PackageTask &task)
     LINGLONG_TRACE("ref installation do action");
 
     mainTask = &task;
-
-    DataMonitor monitor(5, 1, [this, &task](DataMonitor &m) {
-        task.updateStateMessage(
-          fmt::format("{} {:>9}", getTaskMessage(), fmt::format("[{}]", m.getHumanSpeed())));
-    });
-
-    const auto dataConnection =
-      QObject::connect(mainTask,
-                       &service::PackageTask::DataArrived,
-                       [this, &monitor](uint arrived) {
-                           monitor.dataArrived(arrived);
-                           monitor.start();
-
-                           taskFetchedSize += arrived;
-                           if (taskTotalSize > 0 && taskNeededSize > 0) {
-                               mainTask->updateProgress(taskFetchedSize * 100.0 / taskNeededSize);
-                           }
-                       });
-
-    auto disconnectData = utils::finally::finally([dataConnection] {
-        QObject::disconnect(dataConnection);
-    });
-
     auto plan = preInstall(task);
     if (!plan) {
         return LINGLONG_ERR(plan);
     }
 
-    auto res = install(task, *plan);
-    if (!res) {
-        return res;
+    auto requests = downloadRequests(plan->refs);
+    if (!requests) {
+        return LINGLONG_ERR(requests);
+    }
+
+    if (downloadOnly) {
+        if (requests->empty()) {
+            task.updateProgress(100);
+            task.updateStateMessage("Download complete");
+        } else {
+            pm.enqueueDownloadJob(task,
+                                  std::move(*requests),
+                                  fmt::format("Downloading {}", plan->targetRef.toString()));
+        }
+        return LINGLONG_OK;
+    }
+
+    {
+        DataMonitor monitor(task, [this] {
+            return getTaskMessage();
+        });
+        auto downloads = pm.createDownloadSession(task, std::move(*requests));
+
+        auto installed = install(task, *plan, downloads);
+        if (!installed) {
+            return LINGLONG_ERR(installed);
+        }
     }
 
     return postInstall(task, *plan);
@@ -115,7 +118,9 @@ RefInstallationAction::preInstall(Task &task)
     LINGLONG_TRACE("ref installation preInstall");
 
     task.updateState(linglong::api::types::v1::State::Processing,
-                     fmt::format("Installing {} - Preparing...", fuzzyRef.id));
+                     fmt::format("{} {} - Preparing...",
+                                 downloadOnly ? "Downloading" : "Installing",
+                                 fuzzyRef.id));
 
     if (modules.empty()) {
         return LINGLONG_ERR("no modules requested");
@@ -216,9 +221,11 @@ RefInstallationAction::createInstallPlan(package::Reference targetRef, bool isAp
         }
         defaultRef = std::move(*selected);
 
-        auto policy = checkAppInstallPolicy(*mainTask, plan.targetRef, defaultRef);
-        if (!policy) {
-            return LINGLONG_ERR(policy);
+        if (!downloadOnly) {
+            auto policy = checkAppInstallPolicy(*mainTask, plan.targetRef, defaultRef);
+            if (!policy) {
+                return LINGLONG_ERR(policy);
+            }
         }
     }
 
@@ -248,7 +255,7 @@ RefInstallationAction::createInstallPlan(package::Reference targetRef, bool isAp
             plan.modules.push_back(selected);
         }
     }
-    if (modulesInActiveView && repo.hasViewDirectory(plan.targetRef, activeView)) {
+    if (!downloadOnly && modulesInActiveView && repo.hasViewDirectory(plan.targetRef, activeView)) {
         return LINGLONG_ERR("requested modules already installed",
                             extraModuleOnly(modules)
                               ? utils::error::ErrorCode::AppInstallModuleAlreadyExists
@@ -300,33 +307,18 @@ utils::error::Result<RefInstallationAction::InstallPlan> RefInstallationAction::
     return plan;
 }
 
-utils::error::Result<void> RefInstallationAction::install(Task &task, const InstallPlan &plan)
+utils::error::Result<void> RefInstallationAction::install(Task &task,
+                                                          const InstallPlan &plan,
+                                                          DownloadQueue::Session &downloads)
 {
     LINGLONG_TRACE("execute installation plan");
-
-    if (plan.needsDownload()) {
-        for (const auto &group : plan.refs) {
-            for (const auto &item : group.modulesToDownload) {
-                auto stat = repo.getRefStatistics(item.meta);
-                if (!stat) {
-                    LogW("failed to get stat {}", stat.error());
-                    continue;
-                }
-
-                taskTotalSize += stat->archived;
-                taskNeededSize += stat->needed_archived;
-            }
-        }
-    }
-
-    LogD("install total size {}, need download size {}", taskTotalSize, taskNeededSize);
 
     for (const auto &group : plan.refs) {
         const auto message = fmt::format("Installing {}", group.ref.toString());
         setTaskMessage(message);
         task.updateStateMessage(message);
 
-        auto installed = pm.installRef(task, group.ref, group.modules, group.remoteRepo);
+        auto installed = installGroup(task, group, downloads);
         if (!installed) {
             return LINGLONG_ERR(installed);
         }
@@ -351,7 +343,7 @@ utils::error::Result<void> RefInstallationAction::postInstall(Task &task, const 
 
         if (cleaned && *cleaned) {
             auto pruneRet =
-              options.noAutoPrune.value_or(false) ? this->repo.prune() : pm.pruneUnused();
+              options.noAutoPrune.value_or(false) ? pm.pruneObjects() : pm.pruneUnused();
             if (!pruneRet) {
                 LogE("failed to prune after installing {}: {}",
                      plan.targetRef.toString(),
@@ -360,8 +352,8 @@ utils::error::Result<void> RefInstallationAction::postInstall(Task &task, const 
         }
     }
 
-    task.updateState(linglong::api::types::v1::State::Succeed,
-                     fmt::format("Install {} success", plan.targetRef.toString()));
+    task.updateProgress(100);
+    task.updateStateMessage(fmt::format("Install {} success", plan.targetRef.toString()));
 
     return LINGLONG_OK;
 }
