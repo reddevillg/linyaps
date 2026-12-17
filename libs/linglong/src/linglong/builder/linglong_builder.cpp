@@ -464,7 +464,7 @@ utils::error::Result<void> cmdRemoveApp(repo::OSTreeRepo &repo,
         }
     }
     if (prune) {
-        auto v = repo.prune();
+        auto v = repo.cleanOrphans();
         if (!v.has_value()) {
             std::cerr << v.error().message();
         }

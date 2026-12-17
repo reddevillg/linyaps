@@ -799,7 +799,7 @@ TEST_F(RealRepoTest, FailedEntriesRebuildDiscardsUncommittedMergedRecords)
         }
     }
     std::ofstream(repoRoot / "states.json") << document.dump();
-    ASSERT_TRUE(fs::remove(repoRoot / "layers" / brokenItem.commit / "info.json"));
+    fs::rename(repoRoot / "layers" / brokenItem.commit, repoRoot / "missing-deployment");
     fs::remove(repoRoot / "entries/.version");
     repo.reset();
     auto reopened = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
@@ -3441,7 +3441,7 @@ TEST_F(RealRepoTest, UnsupportedCacheVersionOrStateDoesNotTriggerRecovery)
     }
 }
 
-TEST_F(RealRepoTest, VersionOneMigrationPreservesRecordedModulesAndOldConfiguration)
+TEST_F(RealRepoTest, VersionOneMigrationPreservesRecordedModulesAndUsesSelectedConfig)
 {
     const auto binary = repo->getLayerItem(*appRef).value();
     const auto runtime = repo->getLayerItem(*runtimeRef).value();
@@ -3479,11 +3479,39 @@ TEST_F(RealRepoTest, VersionOneMigrationPreservesRecordedModulesAndOldConfigurat
         ASSERT_TRUE(directory);
         EXPECT_TRUE(directory->valid());
     }
-    EXPECT_TRUE(repo->hasActiveView(*appRef));
-    EXPECT_TRUE(repo->isReferenceActive(*runtimeRef));
+    EXPECT_EQ(repo->getDefaultView(*appRef).size(), 1);
+    EXPECT_FALSE(repo->hasActiveView(*appRef));
+    EXPECT_FALSE(repo->isReferenceActive(*runtimeRef));
     EXPECT_EQ(nlohmann::json(repo->getConfig()), nlohmann::json(makeRepoConfig()));
     EXPECT_TRUE(fs::exists(repoRoot / "config.yaml"));
     EXPECT_EQ(readCache().at("version"), "3");
+}
+
+TEST_F(RealRepoTest, LegacyMigrationUsesSelectedConfigWithoutParsingCachedConfig)
+{
+    const auto original = readCache();
+    repo.reset();
+    for (const auto &version : { "1", "2" }) {
+        for (const bool missingConfig : { false, true }) {
+            SCOPED_TRACE(version);
+            SCOPED_TRACE(missingConfig);
+            writeLegacyCache(original, version);
+            auto document = readCache();
+            if (missingConfig) {
+                document.erase("config");
+            } else {
+                document["config"] = "obsolete-cache-config";
+            }
+            std::ofstream(repoRoot / "states.json") << document.dump();
+
+            auto loaded = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+            ASSERT_TRUE(loaded) << loaded.error().message();
+            EXPECT_EQ(readCache().at("config"), nlohmann::json(makeRepoConfig()));
+            EXPECT_EQ(nlohmann::json((*loaded)->getConfig()), nlohmann::json(makeRepoConfig()));
+            EXPECT_TRUE(isReady(*(*loaded)->getLayerItem(*appRef)));
+            EXPECT_FALSE((*loaded)->hasActiveView(*appRef));
+        }
+    }
 }
 
 TEST_F(RealRepoTest, VersionTwoLayersBecomeReadyDuringMigration)
@@ -3502,30 +3530,205 @@ TEST_F(RealRepoTest, VersionTwoLayersBecomeReadyDuringMigration)
     EXPECT_EQ(nlohmann::json::parse(after)["version"], "3");
 }
 
-TEST_F(RealRepoTest, VersionTwoMigrationPreservesDeletedLayersWithoutCheckout)
+TEST_F(RealRepoTest, LegacyMigrationUsesRecordedMetadataAndPreservesMergedDirectories)
 {
-    const auto original = repo->getLayerItem(*appRef).value();
-    ASSERT_TRUE(repo->remove(*appRef, { "binary" }, RemoveMode::Deferred));
-    const auto directory = repoRoot / "layers" / original.commit;
-    ASSERT_GT(fs::remove_all(directory), 0);
-    writeLegacyCache(readCache());
+    const auto ref = Reference::parse("stable:com.example.legacy/1.0.0/x86_64").value();
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(ref, { "binary", "locale", "runtime" })));
+    const auto binary = repo->getLayerItem(ref).value();
+    const auto layers = repo->getRefItems(ref);
+    const auto runtime = std::find_if(layers.begin(), layers.end(), [](const auto &layer) {
+        return layer.info.packageInfoV2Module == "runtime";
+    });
+    ASSERT_NE(runtime, layers.end());
+    const auto directory = repo->getMergedModuleDir(ref).value().path();
+    std::ofstream(directory / "marker") << "unchanged";
+    const auto original = readCache();
+    ASSERT_EQ(original.at("merged").size(), 1);
+    repo.reset();
+    for (const auto &version : { "1", "2" }) {
+        SCOPED_TRACE(version);
+        auto document = original;
+        for (auto &layer : document["layers"]) {
+            layer["info"]["name"] = "recorded name";
+        }
+        auto &record = document["merged"][0];
+        if (std::string_view(version) == "1") {
+            record.erase("name");
+            record.erase("binaryCommit");
+        } else {
+            record["binaryCommit"] = runtime->commit;
+        }
+        writeLegacyCache(std::move(document), version);
+
+        auto loaded = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(loaded) << loaded.error().message();
+        EXPECT_EQ((*loaded)->getLayerItem(ref)->info.name, "recorded name");
+        EXPECT_FALSE((*loaded)->hasActiveView(ref));
+        EXPECT_EQ((*loaded)->getDefaultView(ref).size(), 3);
+        ASSERT_TRUE((*loaded)->getMergedModuleDir(ref));
+        EXPECT_EQ((*loaded)->getMergedModuleDir(ref)->path(), directory);
+        EXPECT_TRUE(fs::exists(directory / "marker"));
+        const auto merged = readCache().at("merged");
+        ASSERT_EQ(merged.size(), 1);
+        EXPECT_EQ(merged[0]["name"], ref.toString());
+        EXPECT_EQ(merged[0]["binaryCommit"], binary.commit);
+        EXPECT_EQ(merged[0]["commits"], original["merged"][0]["commits"]);
+        EXPECT_EQ(merged[0]["modules"], original["merged"][0]["modules"]);
+    }
+}
+
+TEST_F(RealRepoTest, MalformedLegacyStateIsPreservedAndCanBeRetried)
+{
+    const auto original = readCache();
+    repo.reset();
+    for (const auto &version : { "1", "2" }) {
+        for (const bool invalidVersionType : { false, true }) {
+            SCOPED_TRACE(version);
+            SCOPED_TRACE(invalidVersionType);
+            writeLegacyCache(original, version);
+            auto malformed = readCache();
+            if (invalidVersionType) {
+                malformed["version"] = 2;
+            } else {
+                malformed["layers"][0].erase("commit");
+            }
+            std::ofstream(repoRoot / "states.json") << malformed.dump();
+
+            auto rejected = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+            ASSERT_FALSE(rejected);
+            EXPECT_EQ(readCache(), malformed);
+
+            writeLegacyCache(original, version);
+            auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+            ASSERT_TRUE(retried) << retried.error().message();
+            EXPECT_FALSE((*retried)->hasActiveView(*appRef));
+            EXPECT_FALSE((*retried)->hasActiveView(*runtimeRef));
+            EXPECT_EQ(readCache()["version"], "3");
+        }
+    }
+}
+
+TEST_F(RealRepoTest, VersionTwoMigrationLeavesUnrecordedModulesForRetryableCleanup)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
+    const auto main = repo->getLayerItem(*appRef).value();
+    const auto locale = repo->getLayerItem(*appRef, "locale").value();
+    const auto oldMerge = repo->getMergedModuleDir(*appRef).value().path();
+    auto document = readCache();
+    auto &layers = document["layers"];
+    const auto unrecorded = std::find_if(layers.begin(), layers.end(), [&](const auto &layer) {
+        return layer.at("commit") == locale.commit;
+    });
+    ASSERT_NE(unrecorded, layers.end());
+    layers.erase(unrecorded);
+    writeLegacyCache(std::move(document));
+    repo.reset();
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    EXPECT_TRUE((*migrated)->migratedOnOpen());
+    EXPECT_EQ((*migrated)->getRefItems(*appRef).size(), 1);
+    EXPECT_TRUE(fs::exists(oldMerge));
+    const auto current = (*migrated)->getMergedModuleDir(*appRef).value().path();
+    ASSERT_NE(current, oldMerge);
+    migrated->reset();
+
+    auto reopened = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(reopened);
+    repo = std::move(*reopened);
+    EXPECT_FALSE(repo->migratedOnOpen());
+    const auto temporary = repoRoot / "merged" / "tmp_pending";
+    ASSERT_TRUE(fs::create_directory(temporary));
+    const auto orphan = repoRoot / "layers" / std::string(64, 'c');
+    ASSERT_TRUE(fs::create_directory(orphan));
+    fs::rename(repoRoot / "layers", repoRoot / "saved");
+    std::ofstream(repoRoot / "layers") << "interrupt cleanup";
+    EXPECT_FALSE(repo->cleanOrphans());
+    EXPECT_FALSE(fs::exists(oldMerge));
+    EXPECT_EQ(resolveOstreeRef(locale), locale.commit);
+    ASSERT_TRUE(fs::remove(repoRoot / "layers"));
+    fs::rename(repoRoot / "saved", repoRoot / "layers");
+    ASSERT_TRUE(repo->cleanOrphans());
+    EXPECT_FALSE(fs::exists(orphan));
+    EXPECT_FALSE(fs::exists(repoRoot / "layers" / locale.commit));
+    EXPECT_TRUE(resolveOstreeRef(locale).empty());
+    EXPECT_FALSE(hasOstreeCommit(locale.commit));
+    EXPECT_TRUE(fs::exists(temporary));
+    EXPECT_TRUE(fs::exists(current / "files/usr/bin/hello"));
+    EXPECT_EQ(resolveOstreeRef(main), main.commit);
+    EXPECT_FALSE(repo->hasActiveView(*appRef));
+    EXPECT_TRUE(repo->cleanOrphans());
+}
+
+TEST_F(RealRepoTest, VersionTwoMigrationRetainsDeletedLayersUntilNoLongerBusy)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
+    const auto locale = repo->getLayerItem(*appRef, "locale").value();
+    const auto directory = repoRoot / "layers" / locale.commit;
+    auto document = readCache();
+    for (auto &layer : document["layers"]) {
+        if (layer["commit"] == locale.commit) {
+            layer["deleted"] = true;
+        }
+    }
+    writeLegacyCache(std::move(document));
     repo.reset();
 
     auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(migrated) << migrated.error().message();
-    auto deleted = (*migrated)->listLocalBy({ .id = appRef->id, .deleted = true });
+    auto *repository = migrated->get();
+    auto deleted = repository->listLocalBy({ .id = appRef->id, .deleted = true });
     ASSERT_TRUE(deleted);
     ASSERT_EQ(deleted->size(), 1);
-    EXPECT_EQ(deleted->front().commit, original.commit);
+    EXPECT_EQ(deleted->front().commit, locale.commit);
     EXPECT_EQ(deleted->front().state, LayerState::Ready);
+    EXPECT_FALSE(isReady(deleted->front()));
     EXPECT_FALSE(deleted->front().active.value_or(false));
+    EXPECT_TRUE(fs::exists(directory / "files/locale"));
+    EXPECT_THAT(repository->getModuleList(*appRef), testing::ElementsAre("binary"));
+    ASSERT_TRUE(repository->cleanOrphans());
+    EXPECT_TRUE(fs::exists(directory));
+
+    ImportPackageManager manager(std::move(*migrated), repoRoot / "running.lock");
+    manager.containers = { { .app = appRef->toString() } };
+    ASSERT_TRUE(manager.pruneUnused());
+    EXPECT_TRUE(fs::exists(directory));
+    EXPECT_EQ(resolveOstreeRef(locale), locale.commit);
+    EXPECT_EQ(repository->getRefItems(*appRef).size(), 2);
+    manager.containers.clear();
+    ASSERT_TRUE(manager.pruneUnused());
     EXPECT_FALSE(fs::exists(directory));
-    EXPECT_FALSE((*migrated)->getLayerDir(*appRef));
-    auto local = (*migrated)->listLocal();
-    ASSERT_TRUE(local);
-    ASSERT_EQ(local->size(), 1);
-    EXPECT_EQ(local->front().id, runtimeRef->id);
-    EXPECT_TRUE(isReady(*(*migrated)->getLayerItem(*runtimeRef)));
+    EXPECT_TRUE(resolveOstreeRef(locale).empty());
+    EXPECT_EQ(repository->getRefItems(*appRef).size(), 1);
+    EXPECT_FALSE(repository->hasActiveView(*appRef));
+}
+
+TEST_F(RealRepoTest, VersionTwoMigrationKeepsDeletedExtrasWhenMainCommitIsMissing)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale", "doc" })));
+    const auto main = repo->getLayerItem(*appRef).value();
+    const auto locale = repo->getLayerItem(*appRef, "locale").value();
+    auto document = readCache();
+    for (auto &layer : document["layers"]) {
+        if (layer["commit"] == main.commit) {
+            layer["commit"] = std::string(64, 'f');
+            layer["deleted"] = true;
+        } else if (layer["commit"] == locale.commit) {
+            layer["deleted"] = true;
+        }
+    }
+    writeLegacyCache(std::move(document));
+    repo.reset();
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    const auto retained = (*migrated)->getRefItems(*appRef);
+    ASSERT_EQ(retained.size(), 3);
+    EXPECT_EQ(std::count_if(retained.begin(),
+                            retained.end(),
+                            [](const auto &item) {
+                                return item.deleted.value_or(false);
+                            }),
+              2);
+    EXPECT_TRUE((*migrated)->getDefaultView(*appRef).empty());
 }
 
 TEST_F(RealRepoTest, VersionTwoMigrationDoesNotImportUnrecordedModules)
@@ -3572,52 +3775,514 @@ TEST_F(RealRepoTest, VersionTwoMigrationRetainsUsableLayersWithoutOstreeRefs)
     EXPECT_TRUE(fs::exists(directory / "files/usr/bin/hello"));
 }
 
-TEST_F(RealRepoTest, LegacyMigrationPreservesCacheWhenSelectedLayerDirectoriesAreInvalid)
+TEST_F(RealRepoTest, LegacyMigrationAllowsUninstallAndReinstallWithMissingCommitAndDirectories)
 {
-    ASSERT_TRUE(importLayer("com.example.app", "1.0.0", "app", "develop", { "files/develop" }));
-    const auto original = repo->getRefItems(*appRef);
-    const auto baseline = readCache();
+    int argc = 0;
+    QCoreApplication app(argc, nullptr);
+    auto sources = moduleSources(*appRef, { "locale" });
+    ASSERT_TRUE(repo->importLayerDirs(sources));
+    const auto binary = repo->getLayerItem(*appRef).value();
+    const auto merged = repo->getMergedModuleDir(*appRef).value().path();
+    const auto directory = repoRoot / "layers" / binary.commit;
+    const auto object = repoRoot / "repo/objects" / binary.commit.substr(0, 2)
+      / (binary.commit.substr(2) + ".commit");
+    writeLegacyCache(readCache());
+    repo.reset();
+    ASSERT_TRUE(fs::remove(object));
+    ASSERT_GT(fs::remove_all(directory), 0);
+    ASSERT_GT(fs::remove_all(merged), 0);
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    auto *repository = migrated->get();
+    EXPECT_EQ(repository->getDefaultView(*appRef).size(), 2);
+    EXPECT_TRUE(repository->getUsableView(*appRef).empty());
+    EXPECT_FALSE(repository->getMergedModuleDir(*appRef));
+    EXPECT_FALSE(fs::exists(directory));
+    EXPECT_FALSE(fs::exists(merged));
+    EXPECT_FALSE(fs::exists(object));
+    EXPECT_TRUE(isReady(*repository->getLayerItem(*runtimeRef)));
+
+    ImportPackageManager manager(std::move(*migrated), repoRoot / "running.lock");
+    QVariantMap result;
+    uninstallOverPeer(manager,
+                      tempDir->path() / "bus",
+                      { .options = { .noAutoPrune = true },
+                        .package = { .id = appRef->id, .version = appRef->version.toString() } },
+                      result);
+    ASSERT_FALSE(result.empty());
+    ASSERT_EQ(result.value("code").toInt(), static_cast<int>(utils::error::ErrorCode::Success))
+      << result.value("message").toString().toStdString();
+    EXPECT_TRUE(repository->getRefItems(*appRef).empty());
+    EXPECT_TRUE(resolveOstreeRef(binary).empty());
+
+    sources.push_back({ LayerDir(repoRoot / "layersrc-com.example.app"), {} });
+    auto installed = repository->importLayerDirs(sources);
+    ASSERT_TRUE(installed) << installed.error().message();
+    auto view = repository->getMergedModuleDir(*appRef);
+    ASSERT_TRUE(view) << view.error().message();
+    EXPECT_TRUE(fs::exists(view->path() / "files/usr/bin/hello"));
+    EXPECT_TRUE(fs::exists(view->path() / "files/locale"));
+}
+
+TEST_F(RealRepoTest, LegacyMigrationPreservesEqualVersionChannelFallbackOrder)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
+    const auto other = Reference::parse("beta:com.example.app/1.0.0/x86_64").value();
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(other, { "binary" })));
+    const auto app = repo->getLayerItem(*appRef).value();
+    const auto locale = repo->getLayerItem(*appRef, "locale").value();
+    const auto alternate = repo->getLayerItem(other).value();
+    const auto runtime = repo->getLayerItem(*runtimeRef).value();
+    auto original = readCache();
+    original["layers"] = nlohmann::json::array({ locale, alternate, app, runtime });
+    for (auto &layer : original["layers"]) {
+        layer["deleted"] = false;
+    }
+    repo.reset();
+
     for (const auto &version : { "1", "2" }) {
         SCOPED_TRACE(version);
-        for (const bool incompleteDirectory : { false, true }) {
-            SCOPED_TRACE(incompleteDirectory);
-            for (const auto &item : original) {
-                const auto directory = repoRoot / "layers" / item.commit;
-                fs::rename(directory, repoRoot / ("saved-" + item.commit));
-                if (incompleteDirectory) {
-                    ASSERT_TRUE(fs::create_directory(directory));
-                }
+        writeLegacyCache(original, version);
+        auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(migrated) << migrated.error().message();
+        const auto snapshot = readCache();
+        ASSERT_EQ(snapshot["layers"].size(), original["layers"].size());
+        for (std::size_t index = 0; index < original["layers"].size(); ++index) {
+            EXPECT_EQ(snapshot["layers"][index]["commit"], original["layers"][index]["commit"]);
+        }
+        EXPECT_FALSE((*migrated)->hasActiveView(*appRef));
+        EXPECT_FALSE((*migrated)->hasActiveView(other));
+    }
+}
+
+TEST_F(RealRepoTest, VersionTwoMigrationDoesNotPublishModulesWithDeletedMain)
+{
+    const auto ref = Reference::parse("stable:com.example.legacy/1.0.0/x86_64").value();
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(ref, { "binary", "locale", "runtime" })));
+    const auto main = repo->getLayerItem(ref).value();
+    const auto locale = repo->getLayerItem(ref, "locale").value();
+    const auto directory = repoRoot / "layers" / locale.commit;
+    ASSERT_GT(fs::remove_all(directory), 0);
+    const auto legacy =
+      importLayer("org.example.legacy", "1.0.0", "app", "runtime", { "files/legacy" });
+    ASSERT_TRUE(legacy);
+    auto document = readCache();
+    for (auto &layer : document["layers"]) {
+        if (layer["commit"] == main.commit) {
+            layer["deleted"] = true;
+        }
+    }
+    writeLegacyCache(std::move(document));
+    repo.reset();
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    const auto retained = (*migrated)->getRefItems(ref);
+    ASSERT_EQ(retained.size(), 3);
+    for (const auto &item : retained) {
+        EXPECT_EQ(item.deleted.value_or(false), item.commit == main.commit);
+        EXPECT_EQ(item.state, item.commit == main.commit ? LayerState::Ready : LayerState::Merging);
+        EXPECT_FALSE(item.active.value_or(false));
+    }
+    EXPECT_FALSE(fs::exists(directory));
+    EXPECT_TRUE((*migrated)->getDefaultView(ref).empty());
+    EXPECT_FALSE((*migrated)->getMergedModuleDir(ref));
+    EXPECT_FALSE((*migrated)->hasActiveView(ref));
+    EXPECT_FALSE((*migrated)->hasActiveView(*legacy));
+    EXPECT_EQ((*migrated)->getDefaultView(*legacy).size(), 1);
+    EXPECT_TRUE(isReady(*(*migrated)->getLayerItem(*runtimeRef)));
+}
+
+TEST_F(RealRepoTest, LegacyMigrationKeepsLayersWithMissingOrInvalidInfo)
+{
+    const auto original = readCache();
+    const auto app = repo->getLayerItem(*appRef).value();
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GFile) path = g_file_new_for_path((repoRoot / "repo").c_str());
+    g_autoptr(OstreeRepo) ostree = ostree_repo_new(path);
+    ASSERT_TRUE(ostree_repo_open(ostree, nullptr, &error)) << error->message;
+    g_autoptr(GFile) root = nullptr;
+    ASSERT_TRUE(
+      ostree_repo_read_commit(ostree, app.commit.c_str(), &root, nullptr, nullptr, &error))
+      << error->message;
+    g_autoptr(GFile) info = g_file_resolve_relative_path(root, "info.json");
+    ASSERT_TRUE(ostree_repo_file_ensure_resolved(OSTREE_REPO_FILE(info), &error)) << error->message;
+    const std::string checksum = ostree_repo_file_get_checksum(OSTREE_REPO_FILE(info));
+    const auto objectPath =
+      repoRoot / "repo/objects" / checksum.substr(0, 2) / (checksum.substr(2) + ".file");
+    const auto saved = repoRoot / "saved-info-object";
+    repo.reset();
+
+    for (const auto &version : { "1", "2" }) {
+        for (const bool missing : { true, false }) {
+            SCOPED_TRACE(version);
+            SCOPED_TRACE(missing);
+            fs::rename(objectPath, saved);
+            if (!missing) {
+                std::ofstream(objectPath) << "{invalid json";
             }
-            writeLegacyCache(baseline, version);
-            const auto legacy = readCache();
-            repo.reset();
+            writeLegacyCache(original, version);
 
             auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
-            ASSERT_FALSE(migrated);
-            EXPECT_EQ(readCache(), legacy);
-            for (const auto &item : original) {
-                const auto directory = repoRoot / "layers" / item.commit;
-                EXPECT_EQ(fs::exists(directory), incompleteDirectory);
-                EXPECT_FALSE(fs::exists(directory / "info.json"));
-                fs::remove_all(directory);
-                fs::rename(repoRoot / ("saved-" + item.commit), directory);
-            }
+            ASSERT_TRUE(migrated) << migrated.error().message();
+            EXPECT_EQ((*migrated)->getLayerItem(*appRef)->commit, app.commit);
+            EXPECT_FALSE((*migrated)->hasActiveView(*appRef));
+            EXPECT_TRUE(isReady(*(*migrated)->getLayerItem(*runtimeRef)));
+            EXPECT_EQ(readCache()["version"], "3");
 
-            auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
-            ASSERT_TRUE(retried) << retried.error().message();
-            repo = std::move(*retried);
-            EXPECT_TRUE(repo->hasActiveView(*appRef));
-            for (const auto &item : original) {
-                auto retained = repo->getLayerItem(*appRef, item.info.packageInfoV2Module);
-                ASSERT_TRUE(retained);
-                EXPECT_EQ(retained->commit, item.commit);
-                EXPECT_TRUE(isReady(*retained));
-            }
+            fs::remove(objectPath);
+            fs::rename(saved, objectPath);
         }
     }
 }
 
-TEST_F(RealRepoTest, LegacyMigrationRebuildsEntriesAndActivatesDefaultViews)
+TEST_F(RealRepoTest, VersionTwoMigrationSkipsInvalidRecordedReferences)
+{
+    const auto original = readCache();
+    const auto app = repo->getLayerItem(*appRef).value();
+    repo.reset();
+    for (const bool deleted : { false, true }) {
+        SCOPED_TRACE(deleted);
+        auto document = original;
+        for (auto &layer : document["layers"]) {
+            if (layer["commit"] == app.commit) {
+                layer["info"]["arch"] = nlohmann::json::array();
+                layer["deleted"] = deleted;
+            }
+        }
+        writeLegacyCache(std::move(document));
+
+        auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(migrated) << migrated.error().message();
+        EXPECT_TRUE((*migrated)->getRefItems(*appRef).empty());
+        EXPECT_TRUE(isReady(*(*migrated)->getLayerItem(*runtimeRef)));
+        EXPECT_EQ(readCache()["version"], "3");
+    }
+}
+
+TEST_F(RealRepoTest, LegacyLayoutAndStateMigrateTogether)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    const auto oldDirectory = repoRoot / "layers" / branch;
+    fs::create_directories(oldDirectory.parent_path());
+    fs::rename(repoRoot / "layers" / original.commit, oldDirectory);
+    writeLegacyCache(readCache(), "1");
+    std::ofstream(repoRoot / ".version") << "1.5.0";
+    repo.reset();
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    EXPECT_EQ(readCache().at("version"), "3");
+    EXPECT_EQ(resolveOstreeRef("stable:" + branch), original.commit);
+    EXPECT_TRUE(fs::is_symlink(repoRoot / "layers" / original.commit));
+    EXPECT_FALSE((*migrated)->hasActiveView(*appRef));
+    std::ifstream marker(repoRoot / ".version");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(marker), {}), LINGLONG_VERSION);
+}
+
+TEST_F(RealRepoTest, LegacyLayoutCompatibilityIsIndependentOfStateFormat)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto document = readCache();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    const auto oldDirectory = repoRoot / "layers" / branch;
+    fs::create_directories(oldDirectory.parent_path());
+    fs::rename(repoRoot / "layers" / original.commit, oldDirectory);
+    std::ofstream(repoRoot / ".version") << "1.5.0";
+    repo.reset();
+
+    auto loaded = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(loaded) << loaded.error().message();
+    EXPECT_EQ(readCache(), document);
+    EXPECT_EQ(resolveOstreeRef("stable:" + branch), original.commit);
+    EXPECT_TRUE(fs::is_symlink(repoRoot / "layers" / original.commit));
+    auto directory = (*loaded)->getLayerDir(*appRef);
+    ASSERT_TRUE(directory);
+    EXPECT_TRUE(directory->valid());
+}
+
+TEST_F(RealRepoTest, LegacyLayoutIsPreparedBeforeCacheRecovery)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    const auto oldDirectory = repoRoot / "layers" / branch;
+    fs::create_directories(oldDirectory.parent_path());
+    fs::rename(repoRoot / "layers" / original.commit, oldDirectory);
+    ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
+    std::ofstream(repoRoot / ".version") << "1.5.0";
+    repo.reset();
+
+    auto recovered = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(recovered) << recovered.error().message();
+    EXPECT_EQ(resolveOstreeRef("stable:" + branch), original.commit);
+    EXPECT_TRUE(fs::is_symlink(repoRoot / "layers" / original.commit));
+    EXPECT_TRUE((*recovered)->hasActiveView(*appRef));
+    EXPECT_TRUE((*recovered)->hasActiveView(*runtimeRef));
+    EXPECT_EQ(readCache().at("version"), "3");
+}
+
+TEST_F(RealRepoTest, LegacyStateWithoutProgramVersionRunsLayoutAndStateSteps)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    ASSERT_TRUE(fs::remove(repoRoot / ".version"));
+    writeLegacyCache(readCache(), "2");
+    repo.reset();
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    EXPECT_EQ(resolveOstreeRef("stable:" + branch), original.commit);
+    EXPECT_EQ(readCache().at("version"), "3");
+    EXPECT_FALSE((*migrated)->hasActiveView(*appRef));
+}
+
+TEST_F(RealRepoTest, UnsupportedStateIsPreservedAfterLayoutCompatibility)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    auto document = readCache();
+    document["version"] = "999";
+    const auto contents = document.dump();
+    std::ofstream(repoRoot / "states.json") << contents;
+    std::ofstream(repoRoot / ".version") << "1.5.0";
+    repo.reset();
+
+    EXPECT_FALSE(OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig()));
+    EXPECT_EQ(resolveOstreeRef("stable:" + branch), original.commit);
+    std::ifstream after(repoRoot / "states.json");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(after), {}), contents);
+    std::ifstream marker(repoRoot / ".version");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(marker), {}), "1.5.0");
+}
+
+TEST_F(RealRepoTest, InvalidLegacyProgramVersionPreservesStateAndAllowsRetry)
+{
+    const auto original = readCache();
+    repo.reset();
+    for (const auto &version : { "1", "2" }) {
+        writeLegacyCache(original, version);
+        const auto legacy = readCache();
+        std::ofstream(repoRoot / ".version") << "invalid-version";
+        EXPECT_FALSE(OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig()));
+        EXPECT_EQ(readCache(), legacy);
+
+        std::ofstream(repoRoot / ".version") << "1.9.0";
+        auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(retried) << retried.error().message();
+        EXPECT_FALSE((*retried)->hasActiveView(*appRef));
+        EXPECT_EQ(readCache().at("version"), "3");
+    }
+}
+
+TEST_F(RealRepoTest, CurrentStateLoadingDoesNotDependOnProgramVersion)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto branch = original.info.channel + "/" + original.info.id + "/" + original.info.version
+      + "/" + original.info.arch.front() + "/" + original.info.packageInfoV2Module;
+    setOstreeRef(branch, original.commit.c_str());
+    const auto document = readCache();
+    repo.reset();
+    for (const auto &version : { "1.5.0", "invalid-version" }) {
+        std::ofstream(repoRoot / ".version") << version;
+        auto loaded = OSTreeRepo::loadFromPath(repoRoot);
+        ASSERT_TRUE(loaded) << loaded.error().message();
+        EXPECT_EQ(readCache(), document);
+        EXPECT_EQ(resolveOstreeRef("stable:" + branch), "");
+    }
+    ASSERT_TRUE(fs::remove(repoRoot / ".version"));
+    EXPECT_TRUE(OSTreeRepo::loadFromPath(repoRoot));
+    EXPECT_EQ(readCache(), document);
+}
+
+TEST_F(RealRepoTest, CurrentStateLoadPreservesLayerStates)
+{
+    const auto original = readCache();
+    repo.reset();
+    for (const auto state : { LayerState::CheckingOut,
+                              LayerState::Merging,
+                              LayerState::Ready,
+                              LayerState::Removing }) {
+        auto document = original;
+        auto &layer = document["layers"][0];
+        layer["state"] = state;
+        layer["active"] = false;
+        layer["deleted"] = state == LayerState::Removing;
+        std::ofstream(repoRoot / "states.json") << document.dump();
+        std::ofstream(repoRoot / ".version") << LINGLONG_VERSION;
+        std::ofstream(repoRoot / "entries/state-marker") << "preserve exports";
+
+        auto loaded = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(loaded) << loaded.error().message();
+        EXPECT_EQ(readCache(), document);
+        EXPECT_TRUE(fs::exists(repoRoot / "entries/state-marker"));
+    }
+}
+
+TEST_F(RealRepoTest, LegacyLayoutRecoveryReadsOldPackageInfoAndRuntimeMainModule)
+{
+    const auto ref = Reference::parse("main:org.example.legacy/1.0.0/x86_64").value();
+    const auto sources = moduleSources(ref, { "runtime" }, "runtime");
+    auto info = sources.front().directory.info();
+    ASSERT_TRUE(info);
+    auto oldInfo = nlohmann::json(*info);
+    oldInfo["appid"] = oldInfo.at("id");
+    oldInfo.erase("id");
+    oldInfo.erase("channel");
+    std::ofstream(sources.front().directory.path() / "info.json") << oldInfo.dump();
+    ASSERT_TRUE(repo->importLayerDirs(sources));
+    const auto original = repo->getLayerItem(ref).value();
+    ASSERT_EQ(original.info.packageInfoV2Module, "runtime");
+    const auto branch = "main/org.example.legacy/1.0.0/x86_64/runtime";
+    setOstreeRef(original);
+    setOstreeRef(branch, original.commit.c_str());
+    const auto oldDirectory = repoRoot / "layers" / branch;
+    fs::create_directories(oldDirectory.parent_path());
+    fs::rename(repoRoot / "layers" / original.commit, oldDirectory);
+    ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
+    std::ofstream(repoRoot / ".version") << "1.5.0";
+    repo.reset();
+
+    auto recovered = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(recovered) << recovered.error().message();
+    const auto retained = (*recovered)->getLayerItem(ref);
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->commit, original.commit);
+    EXPECT_EQ(retained->info.id, ref.id);
+    EXPECT_EQ(retained->info.channel, "main");
+    EXPECT_EQ(retained->info.packageInfoV2Module, "runtime");
+    EXPECT_TRUE(isReady(*retained));
+    EXPECT_TRUE((*recovered)->hasActiveView(ref));
+    EXPECT_TRUE(fs::exists(repoRoot / "layers" / original.commit / "files/runtime"));
+}
+
+TEST_F(RealRepoTest, LegacyMigrationDeduplicatesCommitAliasesAndKeepsFirstRecord)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto baseline = readCache();
+    repo.reset();
+    for (const bool firstDeleted : { false, true }) {
+        SCOPED_TRACE(firstDeleted);
+        auto document = baseline;
+        auto alias = nlohmann::json(original);
+        alias["repo"] = "another-source";
+        alias["deleted"] = firstDeleted;
+        document["layers"].insert(document["layers"].begin(), alias);
+        writeLegacyCache(std::move(document));
+
+        auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(migrated) << migrated.error().message();
+        const auto retained = (*migrated)->getRefItems(*appRef);
+        ASSERT_EQ(retained.size(), 1);
+        EXPECT_EQ(retained.front().commit, original.commit);
+        EXPECT_EQ(retained.front().repo, "another-source");
+        EXPECT_EQ(retained.front().deleted.value_or(false), firstDeleted);
+        EXPECT_EQ(isReady(retained.front()), !firstDeleted);
+    }
+}
+
+TEST_F(RealRepoTest, LegacyMigrationLeavesMissingPayloadForReinstall)
+{
+    const auto original = repo->getLayerItem(*appRef).value();
+    const auto executable = repoRoot / "layers" / original.commit / "files/usr/bin/hello";
+    ASSERT_TRUE(fs::remove(executable));
+    writeLegacyCache(readCache());
+    repo.reset();
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    repo = std::move(*migrated);
+    EXPECT_FALSE(fs::exists(executable));
+    EXPECT_TRUE(isReady(*repo->getLayerItem(*appRef)));
+
+    ASSERT_TRUE(repo->remove(*appRef, { "binary" }, RemoveMode::Immediate));
+    ASSERT_TRUE(repo->importLayerDir(LayerDir(repoRoot / "layersrc-com.example.app")));
+    auto installed = repo->getLayerDir(*appRef);
+    ASSERT_TRUE(installed);
+    EXPECT_TRUE(fs::exists(installed->path() / "files/usr/bin/hello"));
+}
+
+TEST_F(RealRepoTest, LegacyMigrationAcceptsMissingDeletionMarks)
+{
+    for (const auto &version : { "1", "2" }) {
+        writeLegacyCache(readCache(), version);
+        auto document = readCache();
+        for (auto &layer : document["layers"]) {
+            layer.erase("deleted");
+        }
+        std::ofstream(repoRoot / "states.json") << document.dump();
+        repo.reset();
+        auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(migrated) << migrated.error().message();
+        repo = std::move(*migrated);
+        EXPECT_TRUE(isReady(*repo->getLayerItem(*appRef)));
+        EXPECT_FALSE(repo->hasActiveView(*appRef));
+    }
+}
+
+TEST_F(RealRepoTest, LegacyMigrationLeavesMissingLayerDirectories)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "develop" })));
+    const auto main = repo->getLayerItem(*appRef).value();
+    const auto develop = repo->getLayerItem(*appRef, "develop").value();
+    const auto existing = repoRoot / "layers" / main.commit;
+    const auto missing = repoRoot / "layers" / develop.commit;
+    const auto baseline = readCache();
+    ASSERT_TRUE(fs::remove(existing / "info.json"));
+    ASSERT_GT(fs::remove_all(missing), 0);
+    for (const auto &version : { "1", "2" }) {
+        SCOPED_TRACE(version);
+        writeLegacyCache(baseline, version);
+        repo.reset();
+
+        auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+        ASSERT_TRUE(migrated) << migrated.error().message();
+        repo = std::move(*migrated);
+        EXPECT_FALSE(fs::exists(existing / "info.json"));
+        EXPECT_FALSE(fs::exists(missing));
+        EXPECT_FALSE(repo->hasActiveView(*appRef));
+        EXPECT_EQ(repo->getLayerItem(*appRef)->commit, main.commit);
+        EXPECT_EQ(repo->getLayerItem(*appRef, "develop")->commit, develop.commit);
+    }
+}
+
+TEST_F(RealRepoTest, LegacyMigrationIgnoresInvalidMergesWithoutDroppingLayers)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
+    const auto merged = repo->getMergedModuleDir(*appRef).value().path();
+    const auto runtime = repo->getLayerItem(*runtimeRef).value();
+    const auto original = readCache();
+    auto document = original;
+    auto &records = document["merged"];
+    records[0]["commits"][1] = runtime.commit;
+    records.push_back(nlohmann::json::object());
+    auto missing = original["merged"][0];
+    missing["commits"][1] = std::string(64, 'd');
+    records.push_back(missing);
+    writeLegacyCache(std::move(document));
+    repo.reset();
+
+    auto migrated = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(migrated) << migrated.error().message();
+    EXPECT_TRUE(readCache().at("merged").empty());
+    EXPECT_TRUE(fs::exists(merged));
+    EXPECT_EQ((*migrated)->getRefItems(*appRef).size(), 2);
+    EXPECT_EQ((*migrated)->getUsableView(*appRef).size(), 1);
+    EXPECT_TRUE(isReady(*(*migrated)->getLayerItem(*runtimeRef)));
+}
+
+TEST_F(RealRepoTest, LegacyMigrationLeavesPublicationToTheExportVersionCheck)
 {
     for (const auto &version : { "1", "2" }) {
         SCOPED_TRACE(version);
@@ -3633,9 +4298,16 @@ TEST_F(RealRepoTest, LegacyMigrationRebuildsEntriesAndActivatesDefaultViews)
             auto retained = repo->getLayerItem(ref);
             ASSERT_TRUE(retained);
             EXPECT_TRUE(isReady(*retained));
-            EXPECT_TRUE(repo->hasActiveView(ref));
+            EXPECT_FALSE(repo->hasActiveView(ref));
         }
+        ASSERT_TRUE(repo->fixExportAllEntries());
+        EXPECT_TRUE(fs::exists(repoRoot / "entries/old-marker"));
+        EXPECT_FALSE(repo->hasActiveView(*appRef));
+
+        std::ofstream(repoRoot / "entries/.version") << "outdated";
+        ASSERT_TRUE(repo->fixExportAllEntries());
         EXPECT_FALSE(fs::exists(repoRoot / "entries/old-marker"));
+        EXPECT_TRUE(repo->hasActiveView(*appRef));
         std::ifstream versionFile(repoRoot / "entries/.version");
         EXPECT_EQ(std::string(std::istreambuf_iterator<char>(versionFile), {}),
                   LINGLONG_EXPORT_VERSION);
@@ -3643,7 +4315,7 @@ TEST_F(RealRepoTest, LegacyMigrationRebuildsEntriesAndActivatesDefaultViews)
     }
 }
 
-TEST_F(RealRepoTest, LegacyMigrationRestoresRecordedDefaultsWithMissingMergedDirectories)
+TEST_F(RealRepoTest, LegacyMigrationRetainsInstalledViewWhenMergedDirectoryIsMissing)
 {
     ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
     ASSERT_TRUE(repo->activateReference(*appRef));
@@ -3668,41 +4340,33 @@ TEST_F(RealRepoTest, LegacyMigrationRestoresRecordedDefaultsWithMissingMergedDir
     EXPECT_FALSE(repo->hasActiveView(*appRef));
     const auto selected = repo->getDefaultView(newer);
     ASSERT_EQ(selected.size(), expected.size());
-    EXPECT_TRUE(fs::exists(unpublished->path()));
+    EXPECT_FALSE(fs::exists(unpublished->path()));
+    EXPECT_EQ(repo->getUsableView(newer).size(), 2);
+    EXPECT_FALSE(repo->hasViewDirectory(newer, selected));
     for (const auto &item : expected) {
         EXPECT_TRUE(std::any_of(selected.begin(), selected.end(), [&](const auto &other) {
             return other.commit == item.commit;
         }));
     }
-    EXPECT_TRUE(repo->hasActiveView(newer, selected));
-    EXPECT_TRUE(repo->hasActiveView(*runtimeRef));
-    EXPECT_TRUE(repo->hasActiveView(*anotherRuntime));
+    EXPECT_FALSE(repo->hasActiveView(newer, selected));
+    EXPECT_FALSE(repo->hasActiveView(*runtimeRef));
+    EXPECT_FALSE(repo->hasActiveView(*anotherRuntime));
     const auto doc = repo->getLayerItem(newer, "doc");
     ASSERT_TRUE(doc);
     EXPECT_TRUE(isReady(*doc));
     EXPECT_FALSE(doc->deleted.value_or(false));
     EXPECT_EQ(repo->getRefItems(*appRef).size(), 2);
-
-    auto *repository = repo.get();
-    service::PackageManager manager(std::move(repo), nullptr, nullptr);
-    auto action =
-      service::RefInstallationAction::create(FuzzyReference::parse(newer.toString()).value(),
-                                             { "binary" },
-                                             manager,
-                                             *repository,
-                                             { .skipInteraction = true },
-                                             std::nullopt);
-    service::PackageTask task({});
-    auto installed = action->doAction(task);
-    ASSERT_FALSE(installed);
-    EXPECT_EQ(installed.error().code(),
-              static_cast<int>(utils::error::ErrorCode::AppInstallAlreadyInstalled));
 }
 
-TEST_F(RealRepoTest, LegacyMigrationRetriesWhenSavingFailsAfterExport)
+TEST_F(RealRepoTest, LegacyMigrationPreservesEntriesAndRetriesAfterSaveFailure)
 {
     std::ofstream(repoRoot / "entries/old-marker") << "old entries";
-    writeLegacyCache(readCache());
+    auto document = readCache();
+    auto missing = nlohmann::json(repo->getLayerItem(*appRef).value());
+    missing["commit"] = std::string(64, 'f');
+    missing["info"]["module"] = "locale";
+    document["layers"].push_back(std::move(missing));
+    writeLegacyCache(std::move(document));
     const auto legacy = readCache();
     repo.reset();
     ASSERT_TRUE(fs::create_directory(repoRoot / "temp-states.json"));
@@ -3712,17 +4376,17 @@ TEST_F(RealRepoTest, LegacyMigrationRetriesWhenSavingFailsAfterExport)
     EXPECT_NE(migrated.error().message().find("cannot save migrated repository"),
               std::string::npos);
     EXPECT_EQ(readCache(), legacy);
-    EXPECT_FALSE(fs::exists(repoRoot / "entries/old-marker"));
-    EXPECT_TRUE(fs::exists(repoRoot / "entries/.version"));
+    EXPECT_TRUE(fs::exists(repoRoot / "entries/old-marker"));
 
     ASSERT_TRUE(fs::remove(repoRoot / "temp-states.json"));
-    std::ofstream(repoRoot / "entries/retry-marker") << "export again";
     auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
     ASSERT_TRUE(retried) << retried.error().message();
-    EXPECT_FALSE(fs::exists(repoRoot / "entries/retry-marker"));
+    EXPECT_TRUE(fs::exists(repoRoot / "entries/old-marker"));
     EXPECT_EQ(readCache().at("version"), "3");
-    EXPECT_TRUE((*retried)->hasActiveView(*appRef));
-    EXPECT_TRUE((*retried)->hasActiveView(*runtimeRef));
+    EXPECT_FALSE((*retried)->hasActiveView(*appRef));
+    EXPECT_FALSE((*retried)->hasActiveView(*runtimeRef));
+    EXPECT_EQ((*retried)->getRefItems(*appRef).size(), 2);
+    EXPECT_TRUE((*retried)->getLayerItem(*appRef, "locale"));
 }
 
 TEST_F(RealRepoTest, CurrentCacheDoesNotPublishReadyViewsDuringLoad)
@@ -4490,6 +5154,37 @@ TEST_F(RealRepoTest, PruneRetainsRecordedStatesAndCollectsCommitsKeptOnlyByObsol
     EXPECT_TRUE(fs::exists(merged->path() / "files/usr/bin/hello"));
 }
 
+TEST_F(RealRepoTest, OrphanCleanupKeepsPendingLayersDeferredViewsAndUnrelatedRefs)
+{
+    ASSERT_TRUE(repo->importLayerDirs(moduleSources(*appRef, { "locale" })));
+    ASSERT_TRUE(repo->activateReference(*appRef));
+    const auto merged = repo->getMergedModuleDir(*appRef).value().path();
+    const auto locale = repo->getLayerItem(*appRef, "locale").value();
+    ASSERT_TRUE(repo->remove(*appRef, { "locale" }, RemoveMode::Deferred));
+    ASSERT_TRUE(repo->collectMerged({ appRef->toString() }));
+    ASSERT_TRUE(fs::exists(merged));
+    auto pending = repo->getLayerItem(*runtimeRef).value();
+    pending.active = false;
+    pending.state = LayerState::CheckingOut;
+    RepoCache cache(repoRoot / "states.json");
+    ASSERT_TRUE(cache.load());
+    ASSERT_TRUE(cache.updateLayerItems({ pending }));
+    ASSERT_TRUE(cache.commit());
+    setOstreeRef("local:custom/backup", pending.commit.c_str());
+    const auto stale = repoRoot / "merged" / std::string(64, 'e');
+    ASSERT_TRUE(fs::create_directory(stale));
+
+    ASSERT_TRUE(repo->cleanOrphans());
+    EXPECT_FALSE(fs::exists(stale));
+    EXPECT_TRUE(fs::exists(merged));
+    EXPECT_EQ(resolveOstreeRef("local:custom/backup"), pending.commit);
+    for (const auto &item : { pending, locale }) {
+        EXPECT_TRUE(fs::exists(repoRoot / "layers" / item.commit));
+        EXPECT_EQ(resolveOstreeRef(item), item.commit);
+        EXPECT_TRUE(hasOstreeCommit(item.commit));
+    }
+}
+
 TEST_F(RealRepoTest, PruneRetainsUnrecordedModuleRefsUntilTheyAreRemoved)
 {
     auto legacyRef =
@@ -4624,6 +5319,30 @@ TEST_F(RealRepoTest, CleanPreservesReservedLayersAndDeletesAllOthers)
     EXPECT_TRUE(fs::exists(runCache / "ld.so.cache"));
 }
 
+TEST_F(RealRepoTest, CheckoutRetryReusesAnAlreadyCompleteDirectory)
+{
+    auto pending = repo->getLayerItem(*appRef).value();
+    const auto directory = repoRoot / "layers" / pending.commit;
+    const auto modifiedAt = fs::last_write_time(directory);
+    pending.state = LayerState::CheckingOut;
+    pending.active = false;
+    RepoCache cache(repoRoot / "states.json");
+    ASSERT_TRUE(cache.load());
+    ASSERT_TRUE(cache.updateLayerItems({ pending }));
+    ASSERT_TRUE(cache.commit());
+    ASSERT_TRUE(repo->reloadCache());
+
+    service::Task task;
+    LayerView prepared;
+    auto retried = repo->prepareModules(task, *appRef, { "binary" }, {}, &prepared);
+    ASSERT_TRUE(retried) << retried.error().message();
+    ASSERT_EQ(prepared.size(), 1);
+    EXPECT_EQ(prepared.front().commit, pending.commit);
+    EXPECT_TRUE(isReady(prepared.front()));
+    EXPECT_EQ(fs::last_write_time(directory), modifiedAt);
+    EXPECT_TRUE(fs::exists(directory / "files/usr/bin/hello"));
+}
+
 TEST_F(RealRepoTest, CheckoutRetryRemovesLeftoverContentAndFileTypeConflicts)
 {
     for (const bool directoryConflict : { false, true }) {
@@ -4643,23 +5362,27 @@ TEST_F(RealRepoTest, CheckoutRetryRemovesLeftoverContentAndFileTypeConflicts)
         ASSERT_TRUE(pending);
         EXPECT_EQ(pending->state, LayerState::CheckingOut);
         const auto layerDir = repoRoot / "layers" / pending->commit;
-        fs::create_directories(layerDir / "files");
-        std::ofstream(layerDir / "extra") << "leftover root file";
-        std::ofstream(layerDir / "files/stale") << "leftover nested file";
-        std::ofstream(layerDir / "info.json") << "incomplete metadata";
+        // An interrupted checkout may have already written metadata in the staging directory.
+        const auto staging = repoRoot / "layers/.checkout";
+        ASSERT_TRUE(fs::create_directories(staging / "files"));
+        fs::copy_file(sources.front().directory.path() / "info.json", staging / "info.json");
+        std::ofstream(staging / "extra") << "leftover root file";
+        std::ofstream(staging / "files/stale") << "leftover nested file";
         if (directoryConflict) {
-            fs::create_directories(layerDir / "files/binary");
-            std::ofstream(layerDir / "files/binary/extra") << "directory in place of a file";
+            fs::create_directories(staging / "files/binary");
+            std::ofstream(staging / "files/binary/extra") << "directory in place of a file";
         } else {
-            std::ofstream(layerDir / "files/binary") << "old file content";
+            std::ofstream(staging / "files/binary") << "old file content";
         }
 
-        auto retried = repo->importLayerDirs(sources);
+        service::Task task;
+        auto retried = repo->prepareModules(task, ref, { "binary" }, {});
         ASSERT_TRUE(retried) << retried.error().message();
+        EXPECT_FALSE(fs::exists(staging));
         EXPECT_TRUE(isReady(repo->getLayerItem(ref).value()));
         auto current = repo->getLayerDir(ref);
         ASSERT_TRUE(current);
-        // A retry may create a new commit; a superseded checkout remains until cleanup.
+        EXPECT_EQ(current->path(), layerDir);
         EXPECT_FALSE(fs::exists(current->path() / "extra"));
         EXPECT_FALSE(fs::exists(current->path() / "files/stale"));
         EXPECT_TRUE(fs::is_regular_file(current->path() / "files/binary"));
@@ -5057,6 +5780,8 @@ TEST_F(RealRepoTest, CacheRecoveryRebuildsMergedModules)
     for (const auto &item : prepared) {
         EXPECT_EQ(resolveOstreeRef(item), item.commit);
     }
+    const auto previousMerged = repo->getMergedModuleDir(*appRef).value().path();
+    const auto modifiedAt = fs::last_write_time(previousMerged);
     repo.reset();
     ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
     auto recovered = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
@@ -5073,6 +5798,8 @@ TEST_F(RealRepoTest, CacheRecoveryRebuildsMergedModules)
     }
     auto merged = (*recovered)->getMergedModuleDir(*appRef);
     ASSERT_TRUE(merged) << merged.error().message();
+    EXPECT_EQ(merged->path(), previousMerged);
+    EXPECT_EQ(fs::last_write_time(merged->path()), modifiedAt);
     for (const auto &module : { "binary", "develop", "locale" }) {
         EXPECT_TRUE(fs::exists(merged->path() / "files" / module));
     }
@@ -5087,15 +5814,58 @@ TEST_F(RealRepoTest, CacheRecoveryStopsWhenContentPreparationFails)
 
     EXPECT_FALSE(OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig()));
 
-    auto reopened = OSTreeRepo::loadFromPath(repoRoot);
-    ASSERT_TRUE(reopened) << reopened.error().message();
-    auto pending = (*reopened)->listLocalBy({});
-    ASSERT_TRUE(pending);
-    ASSERT_EQ(pending->size(), 2);
-    for (const auto &item : *pending) {
-        EXPECT_EQ(item.state, LayerState::Merging);
-        EXPECT_FALSE(isReady(item));
+    EXPECT_FALSE(fs::exists(repoRoot / "states.json"));
+    EXPECT_FALSE(OSTreeRepo::loadFromPath(repoRoot));
+
+    ASSERT_TRUE(fs::remove(repoRoot / "entries"));
+    fs::rename(repoRoot / "entries-saved", repoRoot / "entries");
+    auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(retried) << retried.error().message();
+    for (const auto &ref : { *appRef, *runtimeRef }) {
+        EXPECT_TRUE(isReady(*(*retried)->getLayerItem(ref)));
+        EXPECT_TRUE((*retried)->hasActiveView(ref));
     }
+}
+
+TEST_F(RealRepoTest, EmptyLegacyRepositoryCanRecoverWithoutLayerDirectories)
+{
+    const auto root = tempDir->path() / "empty-legacy-repo";
+    ASSERT_TRUE(fs::create_directory(root));
+    auto created = OSTreeRepo::loadOrCreate(root, makeRepoConfig());
+    ASSERT_TRUE(created) << created.error().message();
+    created->reset();
+    ASSERT_TRUE(fs::remove(root / "states.json"));
+    std::ofstream(root / ".version") << "1.0.0";
+
+    auto recovered = OSTreeRepo::loadOrCreate(root, makeRepoConfig());
+    ASSERT_TRUE(recovered) << recovered.error().message();
+    auto local = (*recovered)->listLocal();
+    ASSERT_TRUE(local);
+    EXPECT_TRUE(local->empty());
+    EXPECT_TRUE(fs::exists(root / "states.json"));
+}
+
+TEST_F(RealRepoTest, CacheRecoveryRetriesAfterFinalCommitFailure)
+{
+    repo.reset();
+    ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
+    ASSERT_TRUE(fs::create_directory(repoRoot / "temp-states.json"));
+    std::ofstream(repoRoot / "entries/old-marker") << "old export";
+    std::ofstream(repoRoot / ".version") << "1.9.0";
+
+    auto recovered = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_FALSE(recovered);
+    EXPECT_FALSE(fs::exists(repoRoot / "states.json"));
+    EXPECT_FALSE(fs::exists(repoRoot / "entries/old-marker"));
+    std::ifstream marker(repoRoot / ".version");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(marker), {}), "1.9.0");
+
+    ASSERT_TRUE(fs::remove(repoRoot / "temp-states.json"));
+    auto retried = OSTreeRepo::loadOrCreate(repoRoot, makeRepoConfig());
+    ASSERT_TRUE(retried) << retried.error().message();
+    EXPECT_EQ(readCache().at("version"), "3");
+    EXPECT_TRUE((*retried)->hasActiveView(*appRef));
+    EXPECT_TRUE((*retried)->hasActiveView(*runtimeRef));
 }
 
 TEST_F(RealRepoTest, CorruptCacheIsPreservedWithoutRebuilding)

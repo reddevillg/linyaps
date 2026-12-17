@@ -62,6 +62,8 @@ struct repoCacheQuery
 class RepoCache
 {
 public:
+    static constexpr auto currentVersion = "3";
+
     RepoCache(std::filesystem::path cacheFile);
     RepoCache(const RepoCache &) = delete;
     RepoCache &operator=(const RepoCache &) = delete;
@@ -72,9 +74,8 @@ public:
     static utils::error::Result<api::types::v1::RepoConfigV2>
     loadConfig(const std::filesystem::path &cacheFile);
     utils::error::Result<void> load();
-    // Load the cache, converting legacy formats in memory. Return whether it was converted.
-    // Requires the repository write lock. Never rewrites an unsupported format.
-    utils::error::Result<bool> migrate();
+    // Stage a validated snapshot in memory. The caller prepares its contents and commits it.
+    utils::error::Result<void> replaceSnapshot(api::types::v1::RepositoryCache snapshot);
     // Persist pending changes and the replacement directory entry before returning success.
     // A failed directory sync may leave the new snapshot visible; pending changes remain retryable.
     // No disk write is needed when there are no pending changes.
@@ -123,7 +124,6 @@ private:
     utils::error::Result<void> writeToDisk(const api::types::v1::RepositoryCache &next);
     std::vector<LayerItem> queryLayerItemLocked(const repoCacheQuery &query) const noexcept;
     mutable std::shared_mutex mutex;
-    static constexpr auto cacheFileVersion = "3";
     api::types::v1::RepositoryCache cache;
     std::filesystem::path cacheFile;
     bool dirty{ false };

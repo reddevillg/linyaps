@@ -20,6 +20,7 @@
 #include "linglong/repo/repository_write_lock.h"
 #include "linglong/utils/error/error.h"
 
+#include <nlohmann/json_fwd.hpp>
 #include <ostree.h>
 
 #include <QDir>
@@ -173,8 +174,12 @@ public:
     // Process each reference separately; earlier references remain removed if a later one fails.
     utils::error::Result<std::vector<LayerItem>>
     remove(const std::vector<LayerItem> &items) noexcept;
-    utils::error::Result<void>
-    clean(const std::vector<api::types::v1::RepositoryCacheLayersItem> &reserved) noexcept;
+    utils::error::Result<void> clean(const LayerView &reserved) noexcept;
+    // Keep every recorded layer and merge, including pending and deferred removals.
+    utils::error::Result<void> cleanOrphans() noexcept;
+
+    bool migratedOnOpen() const noexcept { return migrated; }
+
     // The caller must hold the running-container lock through collection.
     utils::error::Result<void>
     collectMerged(const std::vector<std::string> &busyReferences) noexcept;
@@ -269,6 +274,12 @@ public:
     upgradableApps() const noexcept;
 
 private:
+    // Dispatch current-format loading or legacy-state migration under the write lock.
+    utils::error::Result<void> loadOrMigrate(const RepositoryWriteLock &writeLock) noexcept;
+    utils::error::Result<void> loadCurrentState();
+    utils::error::Result<void> migrateState(const nlohmann::json &source);
+    utils::error::Result<void>
+    publishRepositoryViews(const RepositoryWriteLock &writeLock) noexcept;
     utils::error::Result<repo::RemotePackages>
     matchRemoteGroup(const package::FuzzyReference &fuzzyRef,
                      const std::optional<api::types::v1::Repo> &repo,
@@ -289,15 +300,21 @@ private:
                   const std::string &module,
                   const std::optional<api::types::v1::Repo> &remoteRepo) noexcept;
     utils::error::Result<void> prune(const RepositoryWriteLock &writeLock);
+    utils::error::Result<void> cleanOrphansLocked(const RepositoryWriteLock &writeLock);
     utils::error::Result<LayerItem> downloadLayer(const RepositoryWriteLock &writeLock,
                                                   service::Task &taskContext,
                                                   const package::ReferenceWithRepo &refRepo,
                                                   const std::string &module) noexcept;
     utils::error::Result<LayerItem> checkoutLayer(const RepositoryWriteLock &writeLock,
                                                   LayerItem item) noexcept;
+    // Reuse or check out module content without changing or committing repository state.
+    utils::error::Result<package::LayerDir> prepareLayerDirectory(const LayerItem &item) noexcept;
     utils::error::Result<void> commitLayers(const RepositoryWriteLock &writeLock,
                                             std::vector<LayerItem> items,
                                             LayerView *view = nullptr) noexcept;
+    // Complete module exports and stage Ready records without persisting the snapshot.
+    utils::error::Result<void> finishLayerView(const RepositoryWriteLock &writeLock,
+                                               LayerView &view) noexcept;
     utils::error::Result<void>
     activateReference(const RepositoryWriteLock &writeLock,
                       const package::Reference &ref,
@@ -350,6 +367,7 @@ private:
     std::unique_ptr<OstreeRepo, OstreeRepoDeleter> ostreeRepo = nullptr;
     std::filesystem::path repoDir;
     std::unique_ptr<linglong::repo::RepoCache> cache{ nullptr };
+    bool migrated{ false };
 
     std::vector<LayerItem> queryLocalLayers(const repoCacheQuery &query,
                                             bool preferActive = false) const noexcept;
@@ -397,8 +415,6 @@ protected:
     utils::error::Result<void> createNew(api::types::v1::RepoConfigV2 initialConfig) noexcept;
     utils::error::Result<void> openOstree() noexcept;
     utils::error::Result<void> loadCache() noexcept;
-    // Requires the repository write lock.
-    utils::error::Result<void> loadAndMigrateCache(const RepositoryWriteLock &writeLock) noexcept;
     utils::error::Result<void>
     createCache(const api::types::v1::RepoConfigV2 &initialConfig) noexcept;
     utils::error::Result<void>

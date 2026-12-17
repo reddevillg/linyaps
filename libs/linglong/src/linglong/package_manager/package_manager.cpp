@@ -265,6 +265,9 @@ void PackageManager::initDaemonMode(bool peerMode) noexcept
     });
 
     timer->start();
+    if (repo->migratedOnOpen()) {
+        scheduleDeferredUninstall();
+    }
 }
 
 bool PackageManager::isRefBusy(
@@ -481,12 +484,12 @@ void PackageManager::deferredUninstall() noexcept
         return;
     }
 
-    auto collected = repo->collectMerged(runningReferences(running->containers));
+    const auto busy = runningReferences(running->containers);
+    auto collected = repo->collectMerged(busy);
     if (!collected) {
         LogW("failed to collect obsolete merged modules: {}", collected.error());
     }
 
-    // query layers which have been mark 'deleted'
     auto uninstalled = this->repo->listLocalBy(linglong::repo::repoCacheQuery{ .deleted = true });
     if (!uninstalled) {
         LogE("failed to list deleted layers: {}", uninstalled.error());
@@ -510,25 +513,8 @@ void PackageManager::deferredUninstall() noexcept
         node->second.push_back(item);
     }
 
-    if (uninstalledLayers.empty()) {
-        return;
-    }
-
-    for (const auto &container : running->containers) {
-        uninstalledLayers.erase(container.app);
-        uninstalledLayers.erase(container.base);
-        if (container.runtime) {
-            uninstalledLayers.erase(*container.runtime);
-        }
-        if (container.extensions) {
-            for (const auto &ext : *container.extensions) {
-                uninstalledLayers.erase(ext);
-            }
-        }
-    }
-
-    if (uninstalledLayers.empty()) {
-        return;
+    for (const auto &ref : busy) {
+        uninstalledLayers.erase(ref);
     }
 
     for (const auto &layers : uninstalledLayers) {
@@ -537,16 +523,6 @@ void PackageManager::deferredUninstall() noexcept
             LogE("failed to remove lazy deleted reference {}: {}", layers.first, ret.error());
         }
     }
-
-    // Deferred removal only releases the deleted layers and unreachable OSTree objects.
-    // Dependency-aware pruning is intentionally left to an explicit prune or a later package
-    // operation, because the originating auto-prune option is not retained for deferred work.
-    auto pruneRet = this->repo->prune();
-    if (pruneRet) {
-        return;
-    }
-
-    LogE("failed to prune after lazy uninstall: {}", pruneRet.error());
 }
 
 void PackageManager::scheduleDeferredUninstall() noexcept
@@ -562,6 +538,12 @@ void PackageManager::scheduleDeferredUninstall() noexcept
             return;
         }
         deferredUninstall();
+        // Orphans have no owner to check against running containers. Release the container
+        // lock before walking the repository, even when no deferred removals were pending.
+        auto cleaned = repo->cleanOrphans();
+        if (!cleaned) {
+            LogW("failed to clean untracked repository content: {}", cleaned.error());
+        }
         deferredUninstallScheduled = false;
         task.updateState(api::types::v1::State::Succeed, "deferred uninstall");
     });
@@ -1567,7 +1549,9 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
     };
 
     for (const auto &layerItem : *layerItems) {
-        if (layerItem.state != repo::LayerState::Ready) {
+        // Deferred removals can still be in use regardless of their layer state.
+        const bool deleted = layerItem.deleted.value_or(false);
+        if (!deleted && layerItem.state != repo::LayerState::Ready) {
             continue;
         }
 
@@ -1579,7 +1563,7 @@ PackageManager::Prune(std::vector<api::types::v1::PackageInfoV2> &removed) noexc
             continue;
         }
 
-        if (layerItem.deleted.value_or(false)) {
+        if (deleted) {
             if (isRefBusy(*ref, running->containers)) {
                 reserveLayer(layerItem, reserved);
             }

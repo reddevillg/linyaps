@@ -236,8 +236,7 @@ TEST_F(RepoCacheTest, PersistedFilesUsePackageManagerUmask)
     ASSERT_TRUE(cache.commit());
     EXPECT_EQ(fs::status(cacheFile).permissions() & fs::perms::mask,
               common::shared_file_permissions);
-    EXPECT_EQ(fs::status(tempDir.path() / ".version").permissions() & fs::perms::mask,
-              common::shared_file_permissions);
+    EXPECT_FALSE(fs::exists(tempDir.path() / ".version"));
 }
 
 TEST_F(RepoCacheTest, QueryUsesEachFilter)
@@ -545,105 +544,28 @@ TEST_F(RepoCacheTest, CommitFailurePreservesConfigOnDiskAndLoadDiscardsChanges)
     EXPECT_EQ(nlohmann::json::parse(after), expected);
 }
 
-TEST_F(RepoCacheTest, MigrationPreservesLegacyModulesAndDeletionMarks)
-{
-    auto path = tempDir.path() / "states.json";
-    auto live = createLayerItem("c1", "app.live", "1.0.0");
-    auto deleted = createLayerItem("c3", "app.deleted", "1.0.0", true);
-    auto nullable = createLayerItem("c5", "app.nullable", "1.0.0");
-    auto document =
-      nlohmann::json(api::types::v1::RepositoryCache{ .config = createRepoConfig(),
-                                                      .layers = { live, deleted, nullable },
-                                                      .llVersion = "legacy",
-                                                      .version = "2" });
-    for (auto &layer : document["layers"]) {
-        layer.erase("state");
-        layer.erase("active");
-    }
-    document["layers"][2]["deleted"] = nullptr;
-    std::ofstream(path) << document.dump();
-    RepoCache db(path);
-    EXPECT_FALSE(db.load());
-    auto migrated = db.migrate();
-    ASSERT_TRUE(migrated);
-    EXPECT_TRUE(*migrated);
-    EXPECT_FALSE(db.load());
-    {
-        std::ifstream input(path);
-        EXPECT_EQ(nlohmann::json::parse(input), document);
-    }
-    EXPECT_EQ(db.queryLayerItem({}).size(), 3);
-    EXPECT_EQ(db.queryLayerItem({ .id = "app.live" }).front().state, LayerState::Ready);
-    EXPECT_EQ(db.queryLayerItem({ .id = "app.live" }).front().commit, live.commit);
-    EXPECT_EQ(nlohmann::json(db.queryLayerItem({ .id = "app.live" }).front().info),
-              nlohmann::json(live.info));
-    EXPECT_FALSE(db.queryLayerItem({ .id = "app.live" }).front().active.value_or(false));
-    const auto retained = db.queryLayerItem({ .id = "app.deleted" }).front();
-    EXPECT_EQ(retained.state, LayerState::Ready);
-    EXPECT_TRUE(retained.deleted.value_or(false));
-    EXPECT_EQ(db.queryLayerItem({ .id = "app.nullable" }).front().state, LayerState::Ready);
-    ASSERT_TRUE(db.commit());
-    ASSERT_TRUE(db.load());
-    auto again = db.migrate();
-    ASSERT_TRUE(again);
-    EXPECT_FALSE(*again);
-}
-
-TEST_F(RepoCacheTest, LegacyCachesWithoutDeletionMarksMigrate)
+TEST_F(RepoCacheTest, InvalidSnapshotDoesNotReplacePendingChanges)
 {
     const auto path = tempDir.path() / "states.json";
+    RepoCache cache(path);
     const auto original = createLayerItem("c1", "app.live", "1.0.0");
-    auto document = nlohmann::json(api::types::v1::RepositoryCache{ .config = createRepoConfig(),
-                                                                    .layers = { original },
-                                                                    .llVersion = "legacy",
-                                                                    .version = "1" });
-    for (auto &layer : document["layers"]) {
-        layer.erase("state");
-        layer.erase("active");
-        layer.erase("deleted");
-    }
-    document["layers"][0]["state"] = "future-state";
-    document["config"] = { { "version", 1 },
-                           { "defaultRepo", "stable" },
-                           { "repos", { { "stable", "https://example.com/repo" } } } };
-    for (const auto &version : { "1", "2" }) {
-        SCOPED_TRACE(version);
-        document["version"] = version;
-        std::ofstream(path) << document.dump();
-
-        RepoCache cache(path);
-        EXPECT_FALSE(cache.load());
-        auto migrated = cache.migrate();
-        ASSERT_TRUE(migrated) << migrated.error().message();
-        EXPECT_TRUE(*migrated);
-        EXPECT_FALSE(cache.load());
-        {
-            std::ifstream input(path);
-            EXPECT_EQ(nlohmann::json::parse(input), document);
-        }
-
-        const auto layers = cache.queryLayerItem({});
-        ASSERT_EQ(layers.size(), 1);
-        EXPECT_EQ(layers.front().commit, original.commit);
-        EXPECT_EQ(layers.front().repo, original.repo);
-        EXPECT_EQ(nlohmann::json(layers.front().info), nlohmann::json(original.info));
-        EXPECT_EQ(layers.front().state, LayerState::Ready);
-        EXPECT_FALSE(layers.front().deleted.value_or(false));
-        EXPECT_FALSE(layers.front().active.value_or(false));
-
-        ASSERT_TRUE(cache.commit());
-        ASSERT_TRUE(cache.load());
-        std::ifstream input(path);
-        const auto saved = nlohmann::json::parse(input);
-        EXPECT_EQ(saved.at("version"), "3");
-        EXPECT_EQ(saved.at("config"), nlohmann::json(createRepoConfig()));
-        auto again = cache.migrate();
-        ASSERT_TRUE(again);
-        EXPECT_FALSE(*again);
-    }
+    ASSERT_TRUE(cache.initialize(createRepoConfig(), { original }));
+    auto snapshot = api::types::v1::RepositoryCache{ .config = createRepoConfig(),
+                                                     .layers = { original },
+                                                     .llVersion = "test",
+                                                     .version = "2" };
+    EXPECT_FALSE(cache.replaceSnapshot(snapshot));
+    snapshot.version = "3";
+    snapshot.layers.push_back(original);
+    EXPECT_FALSE(cache.replaceSnapshot(snapshot));
+    EXPECT_EQ(cache.queryLayerItem({}).size(), 1);
+    EXPECT_FALSE(fs::exists(path));
+    ASSERT_TRUE(cache.commit());
+    ASSERT_TRUE(cache.load());
+    EXPECT_EQ(cache.queryLayerItem({}).front().commit, original.commit);
 }
 
-TEST_F(RepoCacheTest, MigrationChangesAreStagedAndFailedCommitCanBeRetried)
+TEST_F(RepoCacheTest, SnapshotChangesAreStagedAndFailedCommitCanBeRetried)
 {
     const auto path = tempDir.path() / "states.json";
     const auto temporaryFile = tempDir.path() / "temp-states.json";
@@ -658,9 +580,10 @@ TEST_F(RepoCacheTest, MigrationChangesAreStagedAndFailedCommitCanBeRetried)
     ASSERT_TRUE(fs::create_directory(temporaryFile));
 
     RepoCache cache(path);
-    auto migrated = cache.migrate();
-    ASSERT_TRUE(migrated);
-    ASSERT_TRUE(*migrated);
+    auto snapshot = document;
+    snapshot["version"] = "3";
+    snapshot["layers"][0]["state"] = "ready";
+    ASSERT_TRUE(cache.replaceSnapshot(snapshot.get<api::types::v1::RepositoryCache>()));
     auto selected = cache.queryLayerItem({}).front();
     selected.active = true;
     ASSERT_TRUE(cache.updateLayerItems({ selected }));
@@ -705,39 +628,6 @@ TEST_F(RepoCacheTest, MigrationChangesAreStagedAndFailedCommitCanBeRetried)
     EXPECT_TRUE(cache.queryLayerItem({}).front().active.value_or(false));
 }
 
-TEST_F(RepoCacheTest, UncommittedMigrationCanRestartFromTheLegacyFile)
-{
-    const auto path = tempDir.path() / "states.json";
-    auto document = nlohmann::json(
-      api::types::v1::RepositoryCache{ .config = createRepoConfig(),
-                                       .layers = { createLayerItem("c1", "app.live", "1.0.0") },
-                                       .llVersion = "legacy",
-                                       .version = "2" });
-    document["layers"][0].erase("state");
-    document["layers"][0].erase("active");
-    std::ofstream(path) << document.dump();
-    {
-        RepoCache interrupted(path);
-        auto migrated = interrupted.migrate();
-        ASSERT_TRUE(migrated);
-        ASSERT_TRUE(*migrated);
-        auto selected = interrupted.queryLayerItem({}).front();
-        selected.active = true;
-        ASSERT_TRUE(interrupted.updateLayerItems({ selected }));
-    }
-    {
-        std::ifstream input(path);
-        EXPECT_EQ(nlohmann::json::parse(input), document);
-    }
-    RepoCache retry(path);
-    auto migrated = retry.migrate();
-    ASSERT_TRUE(migrated);
-    EXPECT_TRUE(*migrated);
-    EXPECT_FALSE(retry.queryLayerItem({}).front().active.value_or(false));
-    ASSERT_TRUE(retry.commit());
-    ASSERT_TRUE(retry.load());
-}
-
 TEST_F(RepoCacheTest, InvalidLegacyRepositoryConfigIsPreserved)
 {
     const auto path = tempDir.path() / "states.json";
@@ -756,14 +646,14 @@ TEST_F(RepoCacheTest, InvalidLegacyRepositoryConfigIsPreserved)
 
         EXPECT_FALSE(RepoCache::loadConfig(path));
         RepoCache cache(path);
-        EXPECT_FALSE(cache.migrate());
+        EXPECT_FALSE(cache.load());
 
         std::ifstream input(path);
         EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), contents);
     }
 }
 
-TEST_F(RepoCacheTest, UnknownVersionsAndStatesAreNeverMigratedOrOverwritten)
+TEST_F(RepoCacheTest, UnknownVersionsAndStatesAreNeverLoadedOrOverwritten)
 {
     auto path = tempDir.path() / "states.json";
     RepoCache db(path);
@@ -779,10 +669,6 @@ TEST_F(RepoCacheTest, UnknownVersionsAndStatesAreNeverMigratedOrOverwritten)
         std::ofstream(path) << contents;
         RepoCache reader(path);
         EXPECT_FALSE(reader.load());
-        auto migrated = reader.migrate();
-        if (std::string(version) != "3") {
-            EXPECT_FALSE(migrated);
-        }
         std::ifstream after(path);
         EXPECT_EQ(std::string(std::istreambuf_iterator<char>(after), {}), contents);
     }
@@ -1065,6 +951,36 @@ TEST_F(RepoCacheTest, FailedCommitPreservesAllLayersOnDisk)
     ASSERT_TRUE(fs::remove(blocker));
     ASSERT_TRUE(db.commit());
     EXPECT_TRUE(db.queryExistingLayerItem().empty());
+}
+
+TEST_F(RepoCacheTest, FailedSerializationPreservesStateAndAllowsRetry)
+{
+    const auto path = tempDir.path() / "states.json";
+    RepoCache db(path);
+    ASSERT_TRUE(db.initialize(createRepoConfig()));
+    auto item = createLayerItem("commit", "app.a", "1.0.0");
+    ASSERT_TRUE(db.addLayerItem(item));
+    ASSERT_TRUE(db.commit());
+    const auto original = nlohmann::json(db.queryLayerItem({}));
+
+    item.info.name = std::string(1, static_cast<char>(0xff));
+    ASSERT_TRUE(db.updateLayerItems({ item }));
+    auto saved = db.commit();
+    ASSERT_FALSE(saved);
+    EXPECT_NE(saved.error().message().find("serialize repository cache"), std::string::npos);
+    EXPECT_FALSE(fs::exists(tempDir.path() / "temp-states.json"));
+
+    RepoCache disk(path);
+    ASSERT_TRUE(disk.load());
+    EXPECT_EQ(nlohmann::json(disk.queryLayerItem({})), original);
+
+    item.info.name = "valid name";
+    ASSERT_TRUE(db.updateLayerItems({ item }));
+    ASSERT_TRUE(db.commit());
+    ASSERT_TRUE(disk.load());
+    const auto restored = disk.queryLayerItem({});
+    ASSERT_EQ(restored.size(), 1);
+    EXPECT_EQ(restored.front().info.name, "valid name");
 }
 
 TEST_F(RepoCacheTest, LoadDiscardsStateChangesAfterFailedCommit)

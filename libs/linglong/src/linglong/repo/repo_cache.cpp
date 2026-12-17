@@ -7,7 +7,6 @@
 #include "configure.h"
 #include "linglong/package/version.h"
 #include "linglong/repo/config.h"
-#include "linglong/utils/file.h"
 #include "linglong/utils/finally/finally.h"
 #include "linglong/utils/log/log.h"
 #include "linglong/utils/serialize/json.h"
@@ -81,39 +80,42 @@ parseRepositoryConfig(const nlohmann::json &config)
 {
     LINGLONG_TRACE("parse repository cache config");
 
-    if (!config.at("repos").is_object()) {
-        return config.get<api::types::v1::RepoConfigV2>();
+    const auto repos = config.find("repos");
+    if (repos == config.end() || !repos->is_object()) {
+        return utils::serialize::LoadJSON<api::types::v1::RepoConfigV2>(config);
     }
 
-    auto legacyConfig = config.get<api::types::v1::RepoConfig>();
-    if (legacyConfig.repos.find(legacyConfig.defaultRepo) == legacyConfig.repos.end()) {
+    auto legacyConfig = utils::serialize::LoadJSON<api::types::v1::RepoConfig>(config);
+    if (!legacyConfig) {
+        return LINGLONG_ERR(legacyConfig);
+    }
+    if (legacyConfig->repos.find(legacyConfig->defaultRepo) == legacyConfig->repos.end()) {
         return LINGLONG_ERR("default repo not found in legacy repository config");
     }
 
-    return convertToV2(legacyConfig);
+    return convertToV2(*legacyConfig);
 }
 
 RepoCache::RepoCache(std::filesystem::path cacheFile)
     : cacheFile(std::move(cacheFile))
 {
     cache.llVersion = LINGLONG_VERSION;
-    cache.version = cacheFileVersion;
+    cache.version = currentVersion;
 }
 
 utils::error::Result<api::types::v1::RepoConfigV2>
 RepoCache::loadConfig(const std::filesystem::path &cacheFile)
 {
     LINGLONG_TRACE("load config from repository cache");
-    try {
-        auto ifs = std::ifstream(cacheFile);
-        if (!ifs.is_open()) {
-            return LINGLONG_ERR("failed to open repository cache");
-        }
-        auto data = nlohmann::json::parse(ifs);
-        return parseRepositoryConfig(data.at("config"));
-    } catch (const std::exception &e) {
-        return LINGLONG_ERR(e);
+    auto data = utils::serialize::LoadJSONFile<nlohmann::json>(cacheFile);
+    if (!data) {
+        return LINGLONG_ERR(data);
     }
+    const auto config = data->find("config");
+    if (config == data->end()) {
+        return LINGLONG_ERR("repository cache config is missing");
+    }
+    return parseRepositoryConfig(*config);
 }
 
 utils::error::Result<void> RepoCache::load()
@@ -124,67 +126,30 @@ utils::error::Result<void> RepoCache::load()
     if (!document) {
         return LINGLONG_ERR(document);
     }
-    if (!document->contains("version") || document->at("version") != cacheFileVersion) {
+    const auto version = document->find("version");
+    if (version == document->end() || *version != currentVersion) {
         return LINGLONG_ERR("unsupported cache version; migration or a newer reader is required");
     }
-    try {
-        auto loaded = document->get<api::types::v1::RepositoryCache>();
-        if (const auto *error = validationError(loaded.layers); error != nullptr) {
-            return LINGLONG_ERR(error);
-        }
-        cache = std::move(loaded);
-        dirty = false;
-        return LINGLONG_OK;
-    } catch (const std::exception &e) {
-        return LINGLONG_ERR(e);
+    auto loaded = utils::serialize::LoadJSON<api::types::v1::RepositoryCache>(*document);
+    if (!loaded) {
+        return LINGLONG_ERR(loaded);
     }
+    if (const auto *error = validationError(loaded->layers); error != nullptr) {
+        return LINGLONG_ERR(error);
+    }
+    cache = std::move(*loaded);
+    dirty = false;
+    return LINGLONG_OK;
 }
 
-utils::error::Result<bool> RepoCache::migrate()
+utils::error::Result<void> RepoCache::replaceSnapshot(api::types::v1::RepositoryCache snapshot)
 {
-    LINGLONG_TRACE("migrate repository cache");
+    LINGLONG_TRACE("stage repository snapshot");
     std::unique_lock<std::shared_mutex> guard(mutex);
-    auto document = utils::serialize::LoadJSONFile<nlohmann::json>(cacheFile);
-    if (!document) {
-        return LINGLONG_ERR(document);
+    if (snapshot.version != currentVersion) {
+        return LINGLONG_ERR("unsupported cache version: " + snapshot.version);
     }
-    try {
-        const auto version = document->at("version").get<std::string>();
-        if (version != cacheFileVersion && version != "1" && version != "2") {
-            return LINGLONG_ERR("unsupported cache version: " + version);
-        }
-
-        const bool converted = version != cacheFileVersion;
-        if (converted) {
-            auto config = parseRepositoryConfig(document->at("config"));
-            if (!config) {
-                return LINGLONG_ERR(config);
-            }
-            (*document)["config"] = std::move(*config);
-
-            // Old formats cannot identify the currently published application view.
-            for (auto &layer : document->at("layers")) {
-                layer["state"] = "ready";
-                layer["active"] = false;
-            }
-            if (document->contains("merged") && document->at("merged").is_array()) {
-                for (auto &merged : document->at("merged")) {
-                    merged["active"] = false;
-                }
-            }
-            (*document)["version"] = cacheFileVersion;
-            (*document)["ll-version"] = LINGLONG_VERSION;
-        }
-        auto next = document->get<api::types::v1::RepositoryCache>();
-        if (const auto *error = validationError(next.layers); error != nullptr) {
-            return LINGLONG_ERR(error);
-        }
-        cache = std::move(next);
-        dirty = converted;
-        return converted;
-    } catch (const std::exception &e) {
-        return LINGLONG_ERR(e);
-    }
+    return replace(std::move(snapshot));
 }
 
 utils::error::Result<void> RepoCache::commit()
@@ -491,7 +456,12 @@ utils::error::Result<void> RepoCache::writeToDisk(const api::types::v1::Reposito
         }
     });
 
-    auto data = nlohmann::json(next).dump();
+    std::string data;
+    try {
+        data = nlohmann::json(next).dump();
+    } catch (const nlohmann::json::exception &e) {
+        return LINGLONG_ERR("failed to serialize repository cache", e);
+    }
     ofs << data;
     ofs.close();
     if (!ofs) {
@@ -528,14 +498,6 @@ utils::error::Result<void> RepoCache::writeToDisk(const api::types::v1::Reposito
         return LINGLONG_ERR(fmt::format("failed to sync cache directory {}", parent_path),
                             std::error_code(errno, std::generic_category()));
     }
-
-    auto versionTag = parent_path / ".version";
-    auto versionWritten = utils::writeFile(versionTag, LINGLONG_VERSION);
-    if (!versionWritten) {
-        LogE("failed to write file {}: {}", versionTag.string(), versionWritten.error());
-        return LINGLONG_OK;
-    }
-
     return LINGLONG_OK;
 }
 
