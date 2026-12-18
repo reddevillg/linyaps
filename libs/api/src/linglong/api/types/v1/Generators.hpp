@@ -1396,6 +1396,7 @@ x.cdiDevices = get_stack_optional<std::vector<CdiDeviceEntry>>(j, "cdiDevices");
 x.extensions = get_stack_optional<std::map<std::string, std::vector<std::string>>>(j, "extensions");
 x.hostDynamic = get_stack_optional<std::vector<Mount>>(j, "hostDynamic");
 x.instance = get_stack_optional<std::string>(j, "instance");
+x.modules = get_stack_optional<std::map<std::string, std::map<std::string, std::string>>>(j, "modules");
 x.mounts = get_stack_optional<std::vector<Mount>>(j, "mounts");
 x.overlayfs = get_stack_optional<std::string>(j, "overlayfs");
 x.resolvConf = get_stack_optional<std::string>(j, "resolvConf");
@@ -1423,6 +1424,9 @@ j["hostDynamic"] = x.hostDynamic;
 }
 if (x.instance) {
 j["instance"] = x.instance;
+}
+if (x.modules) {
+j["modules"] = x.modules;
 }
 if (x.mounts) {
 j["mounts"] = x.mounts;
@@ -1814,6 +1818,7 @@ default: throw std::runtime_error("Unexpected value in enumeration \"DeviceOptio
 inline void from_json(const json & j, InteractionMessageType & x) {
 if (j == "Downgrade") x = InteractionMessageType::Downgrade;
 else if (j == "Install") x = InteractionMessageType::Install;
+else if (j == "Overwrite") x = InteractionMessageType::Overwrite;
 else if (j == "Uninstall") x = InteractionMessageType::Uninstall;
 else if (j == "Unknown") x = InteractionMessageType::Unknown;
 else if (j == "Upgrade") x = InteractionMessageType::Upgrade;
@@ -1824,6 +1829,7 @@ inline void to_json(json & j, const InteractionMessageType & x) {
 switch (x) {
 case InteractionMessageType::Downgrade: j = "Downgrade"; break;
 case InteractionMessageType::Install: j = "Install"; break;
+case InteractionMessageType::Overwrite: j = "Overwrite"; break;
 case InteractionMessageType::Uninstall: j = "Uninstall"; break;
 case InteractionMessageType::Unknown: j = "Unknown"; break;
 case InteractionMessageType::Upgrade: j = "Upgrade"; break;

@@ -131,7 +131,7 @@ utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &ref
     LINGLONG_TRACE("pull " + ref.toString());
 
     if (repo.getLayerDir(ref, module)) {
-        return LINGLONG_OK;
+        return repo.activateReference(ref, std::nullopt, {}, false);
     }
 
     service::PackageTask tmpTask({});
@@ -160,19 +160,22 @@ utils::error::Result<void> pullResolvedRef(const package::ReferenceWithRepo &ref
                      [&tmpTask]() {
                          tmpTask.Cancel();
                      });
-    auto res = repo.pull(tmpTask, refRepo, module);
+    repo::LayerView view;
+    auto res = repo.prepareModules(tmpTask,
+                                   refRepo.reference,
+                                   { module },
+                                   { { module, refRepo.repo } },
+                                   &view);
     if (!res) {
         return LINGLONG_ERR(res);
     }
 
-    return LINGLONG_OK;
+    return repo.activateReference(ref, std::nullopt, view, false);
 }
 
-utils::error::Result<DependencyReference>
-clearDependency(const std::string &fuzzyRefStr,
-                repo::OSTreeRepo &repo,
-                bool useRemote,
-                std::optional<std::string> module) noexcept
+utils::error::Result<DependencyReference> clearDependency(const std::string &fuzzyRefStr,
+                                                          repo::OSTreeRepo &repo,
+                                                          bool useRemote) noexcept
 {
     LINGLONG_TRACE("clear dependency " + fuzzyRefStr);
 
@@ -186,10 +189,6 @@ clearDependency(const std::string &fuzzyRefStr,
     if (localResult) {
         localRef = std::move(localResult).value();
     }
-    if (localRef && module && !repo.getLayerDir(*localRef, *module)) {
-        localRef.reset();
-    }
-
     if (localRef && fuzzyRef->version && *fuzzyRef->version == localRef->version.toString()) {
         return DependencyReference{ std::nullopt, std::move(localRef) };
     }
@@ -203,9 +202,23 @@ clearDependency(const std::string &fuzzyRefStr,
     }
 
     std::optional<package::ReferenceWithRepo> remoteRef;
-    auto remoteResult = repo.latestRemoteReference(*fuzzyRef);
+    std::optional<repo::RemotePackages> candidates;
+    auto remoteResult = repo.matchRemoteByPriority(*fuzzyRef);
     if (remoteResult) {
-        remoteRef = std::move(remoteResult).value();
+        candidates = std::move(*remoteResult);
+        if (!candidates->empty()) {
+            auto primary = candidates->getLatestPackage();
+            if (!primary && !localRef) {
+                return LINGLONG_ERR(primary);
+            }
+            if (primary) {
+                auto reference = package::Reference::fromPackageInfo(primary->second.get());
+                if (!reference) {
+                    return LINGLONG_ERR(reference);
+                }
+                remoteRef = package::ReferenceWithRepo{ primary->first.get(), *reference };
+            }
+        }
     }
 
     bool preferRemote =
@@ -218,29 +231,38 @@ clearDependency(const std::string &fuzzyRefStr,
         remoteRef.reset();
     }
 
-    return DependencyReference{ std::move(remoteRef), std::move(localRef) };
+    std::optional<repo::ModuleSources> sources;
+    if (candidates) {
+        const auto &selected = remoteRef ? remoteRef->reference : *localRef;
+        const auto modules = candidates->getReferenceModules(selected);
+        // A group matched by the fuzzy request may only contain older versions than the
+        // reused local primary. Select a group for that exact Reference when needed.
+        if (!modules.empty()) {
+            sources = candidates->getReferenceSources(selected, modules);
+        }
+    }
+    return DependencyReference{ std::move(remoteRef), std::move(localRef), std::move(sources) };
 }
 
 utils::error::Result<package::Reference> pullDependency(const std::string &fuzzyRefStr,
-                                                        repo::OSTreeRepo &repo,
-                                                        const std::string &module) noexcept
+                                                        repo::OSTreeRepo &repo) noexcept
 {
     LINGLONG_TRACE("pull dependency " + fuzzyRefStr);
 
-    auto ref = clearDependency(fuzzyRefStr,
-                               repo,
-                               true,
-                               module == "binary" ? std::nullopt : std::optional{ module });
+    auto ref = clearDependency(fuzzyRefStr, repo, true);
     if (!ref) {
         return LINGLONG_ERR(ref);
     }
 
-    auto [refRepo, localRef] = std::move(*ref);
+    auto &refRepo = ref->remote;
+    auto &localRef = ref->local;
     if (!refRepo) {
         return std::move(*localRef);
     }
 
-    auto pullRes = pullResolvedRef(*refRepo, repo, module);
+    const auto primaryModule =
+      ref->sources && ref->sources->count("binary") == 0 ? "runtime" : "binary";
+    auto pullRes = pullResolvedRef(*refRepo, repo, primaryModule);
     if (!pullRes) {
         if (localRef) {
             LogW("failed to pull version {}, use local version {}: {}",
@@ -434,23 +456,18 @@ utils::error::Result<void> cmdRemoveApp(repo::OSTreeRepo &repo,
             continue;
         }
         auto modules = repo.getModuleList(*r);
-        for (const auto &module : modules) {
-            auto v = repo.remove(*r, module);
+        if (!modules.empty()) {
+            auto v = repo.remove(*r, modules, repo::RemoveMode::Immediate);
             if (!v.has_value()) {
                 std::cerr << ref << ": " << v.error().message() << std::endl;
-                continue;
             }
         }
     }
     if (prune) {
-        auto v = repo.prune();
+        auto v = repo.cleanOrphans();
         if (!v.has_value()) {
             std::cerr << v.error().message();
         }
-    }
-    auto v = repo.mergeModules();
-    if (!v.has_value()) {
-        std::cerr << v.error().message();
     }
     return LINGLONG_OK;
 }
@@ -734,7 +751,7 @@ Builder::ensureUtils(const std::string &id, const package::Architecture &arch) n
         return LINGLONG_ERR(fuzzyRef);
     }
 
-    auto ref = detail::pullDependency(fuzzyRef->toString(), this->repo, "binary");
+    auto ref = detail::pullDependency(fuzzyRef->toString(), this->repo);
     if (!ref) {
         return LINGLONG_ERR("failed to get utils " + id, ref);
     }
@@ -763,13 +780,13 @@ Builder::ensureUtils(const std::string &id, const package::Architecture &arch) n
     // assumes these dependencies are available for the current architecture,
     // this requires the same version of `build-utils` to be built for both
     // the target and the current architectures.
-    auto baseRef = detail::pullDependency(info.base, this->repo, "binary");
+    auto baseRef = detail::pullDependency(info.base, this->repo);
     if (!baseRef) {
         return LINGLONG_ERR("base not exist: " + info.base, baseRef);
     }
 
     if (info.runtime) {
-        auto runtimeRef = detail::pullDependency(info.runtime.value(), this->repo, "binary");
+        auto runtimeRef = detail::pullDependency(info.runtime.value(), this->repo);
         if (!runtimeRef) {
             return LINGLONG_ERR("runtime not exist: " + info.runtime.value(), runtimeRef);
         }
@@ -853,11 +870,6 @@ utils::error::Result<void> Builder::buildStagePullDependency() noexcept
         }
     }
 
-    auto merged = repo.mergeModules();
-    if (!merged) {
-        return LINGLONG_ERR("failed to merge modules", merged);
-    }
-
     auto finished = finishProjectLockDependencies(*plan, *baseRef, runtimeRef);
     if (!finished) {
         return LINGLONG_ERR(finished);
@@ -878,9 +890,16 @@ auto Builder::fetchProjectDependency(const DependencyFetchRequest &request) noex
             return LINGLONG_ERR("invalid locked dependency reference", reference);
         }
 
-        std::optional<package::ReferenceWithRepo> remote;
-        for (const auto &module : lockedEntry.resolved.modules) {
-            auto fetched = ensureDependencyModule(*reference, module, remote);
+        std::optional<repo::ModuleSources> sources;
+        auto modules = lockedEntry.resolved.modules;
+        std::stable_sort(modules.begin(), modules.end(), [](const auto &left, const auto &right) {
+            const auto isMain = [](const auto &module) {
+                return module == "binary" || module == "runtime";
+            };
+            return isMain(left) && !isMain(right);
+        });
+        for (const auto &module : modules) {
+            auto fetched = ensureDependencyModule(*reference, module, sources);
             if (!fetched) {
                 printDependencyStatus(*reference, module, "failed");
                 return LINGLONG_ERR(fetched);
@@ -912,10 +931,10 @@ auto Builder::fetchResolvedProjectDependency(const ResolveDependencyRequest &req
         return LINGLONG_ERR(ref);
     }
 
-    auto &[remote, localRef] = *ref;
+    auto &[remote, localRef, sources] = *ref;
     auto reference = remote ? remote->reference : *localRef;
 
-    auto binary = ensureDependencyModule(reference, "binary", remote);
+    auto binary = ensureDependencyModule(reference, "binary", sources);
     if (!binary && localRef && *localRef != reference) {
         LogW("failed to fetch binary module of {}, use local version {}: {}",
              reference.toString(),
@@ -923,7 +942,8 @@ auto Builder::fetchResolvedProjectDependency(const ResolveDependencyRequest &req
              binary.error().message());
         reference = *localRef;
         remote.reset();
-        binary = ensureDependencyModule(reference, "binary", remote);
+        sources.reset();
+        binary = ensureDependencyModule(reference, "binary", sources);
     }
     if (!binary) {
         printDependencyStatus(reference, "binary", "failed");
@@ -931,7 +951,7 @@ auto Builder::fetchResolvedProjectDependency(const ResolveDependencyRequest &req
     }
     printDependencyStatus(reference, "binary", "complete");
 
-    auto develop = ensureDependencyModule(reference, "develop", remote);
+    auto develop = ensureDependencyModule(reference, "develop", sources);
     if (!develop && !buildOptions.skipPullDepend) {
         LogW("failed to fetch develop module of {}: {}",
              reference.toString(),
@@ -943,7 +963,7 @@ auto Builder::fetchResolvedProjectDependency(const ResolveDependencyRequest &req
 
 auto Builder::ensureDependencyModule(const package::Reference &reference,
                                      const std::string &module,
-                                     std::optional<package::ReferenceWithRepo> &remote) noexcept
+                                     std::optional<repo::ModuleSources> &sources) noexcept
   -> utils::error::Result<void>
 {
     LINGLONG_TRACE("ensure dependency module " + reference.toString() + "/" + module);
@@ -957,37 +977,30 @@ auto Builder::ensureDependencyModule(const package::Reference &reference,
                             + module);
     }
 
-    if (!remote) {
-        auto fuzzy = package::FuzzyReference::parse(reference.toString());
-        if (!fuzzy) {
-            return LINGLONG_ERR(fuzzy);
-        }
-
-        auto candidates = repo.matchRemoteByPriority(*fuzzy);
+    if (!sources) {
+        auto candidates = repo.matchRemoteReferenceByPriority(reference);
         if (!candidates) {
             return LINGLONG_ERR("failed to find dependency remotely: " + reference.toString(),
                                 candidates);
         }
-
-        for (const auto &[candidateRepo, packages] : candidates->getRepoPackages()) {
-            for (const auto &packageInfo : packages) {
-                auto candidate = package::Reference::fromPackageInfo(packageInfo);
-                if (candidate && *candidate == reference) {
-                    remote = package::ReferenceWithRepo{ candidateRepo, *candidate };
-                    break;
-                }
-            }
-            if (remote) {
-                break;
-            }
-        }
-        if (!remote) {
-            return LINGLONG_ERR("dependency is unavailable remotely: " + reference.toString());
-        }
+        sources =
+          candidates->getReferenceSources(reference, candidates->getReferenceModules(reference));
     }
 
-    assert(remote->reference == reference);
-    auto pulled = detail::pullResolvedRef(*remote, repo, module);
+    auto source = sources->find(module);
+    if (module == "binary" || module == "runtime") {
+        source = sources->find("binary");
+        if (source == sources->end()) {
+            source = sources->find("runtime");
+        }
+    }
+    if (source == sources->end()) {
+        return LINGLONG_ERR("dependency module is unavailable in the selected priority group: "
+                            + reference.toString() + "/" + module);
+    }
+
+    const package::ReferenceWithRepo remote{ source->second, reference };
+    auto pulled = detail::pullResolvedRef(remote, repo, source->first);
     if (!pulled) {
         return LINGLONG_ERR(pulled);
     }
@@ -1724,14 +1737,7 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                                                       .libs = project.package.libs };
     }
 
-    // 从本地仓库清理旧的ref
-    auto existsModules = this->repo.getModuleList(*projectRef);
-    for (const auto &module : existsModules) {
-        auto result = this->repo.remove(*projectRef, module);
-        if (!result) {
-            LogD("remove {} {}", projectRef->toString(), result.error().message());
-        }
-    }
+    std::vector<repo::OSTreeRepo::LayerImport> sources;
     // 推送新的ref到本地仓库
     printMessage("[Commit Contents]");
     printMessage(QString("%1%2%3%4")
@@ -1771,10 +1777,28 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                             .arg("committing")
                             .toStdString(),
                           2);
-        auto localLayer = this->repo.importLayerDir(moduleOutput);
-        if (!localLayer) {
-            return LINGLONG_ERR(localLayer);
-        }
+        sources.push_back({ moduleOutput, {} });
+    }
+    repo::LayerView view;
+    auto prepared = repo.importLayerDirs(sources, &view);
+    if (!prepared) {
+        return LINGLONG_ERR(prepared);
+    }
+    // A complete build replaces the package's module set; directory import can still add modules.
+    view.erase(std::remove_if(view.begin(),
+                              view.end(),
+                              [&](const auto &item) {
+                                  return std::find(packageModules.begin(),
+                                                   packageModules.end(),
+                                                   item.info.packageInfoV2Module)
+                                    == packageModules.end();
+                              }),
+               view.end());
+    auto activated = repo.activateReference(*projectRef, std::nullopt, view, false);
+    if (!activated) {
+        return LINGLONG_ERR(activated);
+    }
+    for (const auto &module : std::as_const(packageModules)) {
         printReplacedText(QString("%1%2%3%4")
                             .arg(info.id.c_str(), appIDPrintWidth) // NOLINT
                             .arg(info.version.c_str(), -15)        // NOLINT
@@ -1783,11 +1807,6 @@ utils::error::Result<void> Builder::commitToLocalRepo() noexcept
                             .toStdString(),
                           2);
     }
-    auto mergeRet = this->repo.mergeModules();
-    if (!mergeRet) {
-        return mergeRet;
-    }
-
     return LINGLONG_OK;
 }
 
@@ -2242,11 +2261,16 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
         if (!info) {
             return LINGLONG_ERR(info);
         }
-        auto result = ostree.importLayerDir(layerDir);
+        repo::LayerView view;
+        auto result = ostree.importLayerDir(layerDir, {}, &view);
         if (!result) {
             return LINGLONG_ERR(result);
         }
-        return LINGLONG_OK;
+        auto ref = package::Reference::fromPackageInfo(*info);
+        if (!ref) {
+            return LINGLONG_ERR(ref);
+        }
+        return ostree.activateReference(*ref, std::nullopt, view, false);
     }
     auto layerFile = package::LayerFile::New(path.c_str());
     if (!layerFile) {
@@ -2260,12 +2284,21 @@ utils::error::Result<void> Builder::importLayer(repo::OSTreeRepo &ostree,
         return LINGLONG_ERR(layerDir);
     }
 
-    auto result = ostree.importLayerDir(*layerDir);
+    auto info = layerDir->info();
+    if (!info) {
+        return LINGLONG_ERR(info);
+    }
+    auto ref = package::Reference::fromPackageInfo(*info);
+    if (!ref) {
+        return LINGLONG_ERR(ref);
+    }
+    repo::LayerView view;
+    auto result = ostree.importLayerDir(*layerDir, {}, &view);
     if (!result) {
         return LINGLONG_ERR(result);
     }
 
-    return LINGLONG_OK;
+    return ostree.activateReference(*ref, std::nullopt, view, false);
 }
 
 utils::error::Result<void> Builder::run(std::vector<std::string> modules,
@@ -2294,6 +2327,7 @@ utils::error::Result<void> Builder::run(std::vector<std::string> modules,
     runtime::RunContext runContext(this->repo);
     linglong::runtime::ResolveOptions opts;
     opts.depsExcludeDev = !debug;
+    opts.allowTemporaryMerge = true;
     opts.appModules = std::move(modules);
     if (!extensions.empty()) {
         opts.extensionRefs = extensions;

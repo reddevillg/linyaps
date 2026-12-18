@@ -4,70 +4,115 @@
 
 #pragma once
 
+#include "linglong/api/types/v1/ExtensionDefine.hpp"
 #include "linglong/api/types/v1/RepositoryCacheLayersItem.hpp"
 #include "linglong/package/layer_dir.h"
 #include "linglong/package/reference.h"
 #include "linglong/utils/error/error.h"
 
-#include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
+namespace linglong::repo {
+class OSTreeRepo;
+}
+
 namespace linglong::runtime {
 
-class RunContext;
+struct LayerExtensionInfo
+{
+    api::types::v1::ExtensionDefine extensionInfo;
+    std::string forRef;
+};
 
-class RuntimeLayer
+class UnresolvedLayer;
+
+class ResolvedLayer
 {
 public:
-    RuntimeLayer(const RuntimeLayer &) = delete;
-    RuntimeLayer &operator=(const RuntimeLayer &) = delete;
-    RuntimeLayer(RuntimeLayer &&) = default;
-    RuntimeLayer &operator=(RuntimeLayer &&) = default;
+    ResolvedLayer(const ResolvedLayer &) = delete;
+    ResolvedLayer &operator=(const ResolvedLayer &) = delete;
+    ResolvedLayer(ResolvedLayer &&) = default;
+    ResolvedLayer &operator=(ResolvedLayer &&) = default;
 
-    static utils::error::Result<RuntimeLayer> create(package::Reference ref,
-                                                     const RunContext &context);
+    const package::Reference &getReference() const noexcept { return reference; }
 
-    struct ExtensionRuntimeLayerInfo
+    const api::types::v1::RepositoryCacheLayersItem &getPrimaryItem() const noexcept
     {
-        api::types::v1::ExtensionDefine extensionInfo;
-        std::reference_wrapper<RuntimeLayer> extensionLayer;
-        std::string forRef;
-    };
-
-    utils::error::Result<void>
-    resolveLayer(const std::optional<std::vector<std::string>> &includeModules = std::nullopt,
-                 const std::optional<std::vector<std::string>> &excludeModules = std::nullopt);
-
-    [[nodiscard]] const api::types::v1::RepositoryCacheLayersItem &getCachedItem() const noexcept
-    {
-        return cachedItem;
+        return primaryItem;
     }
 
-    [[nodiscard]] const package::Reference &getReference() const noexcept { return reference; }
+    const package::LayerDir &getLayerDir() const noexcept { return layerDir; }
 
-    [[nodiscard]] const std::optional<package::LayerDir> &getLayerDir() const noexcept
-    {
-        return layerDir;
-    }
+    const std::map<std::string, std::string> &getModules() const noexcept { return modules; }
 
-    void setExtensionInfo(ExtensionRuntimeLayerInfo info) noexcept { extensionOf = info; }
-
-    [[nodiscard]] const std::optional<ExtensionRuntimeLayerInfo> &getExtensionInfo() const noexcept
+    const std::optional<LayerExtensionInfo> &getExtensionInfo() const noexcept
     {
         return extensionOf;
     }
 
 private:
-    RuntimeLayer(package::Reference ref, const RunContext &context);
+    friend class UnresolvedLayer;
+
+    ResolvedLayer(package::Reference ref,
+                  api::types::v1::RepositoryCacheLayersItem primary,
+                  std::map<std::string, std::string> selectedModules,
+                  package::LayerDir directory,
+                  std::optional<package::TempLayerDir> temporary,
+                  std::optional<LayerExtensionInfo> extension);
 
     package::Reference reference;
-    const RunContext *runContext{ nullptr };
-    std::optional<package::LayerDir> layerDir;
+    api::types::v1::RepositoryCacheLayersItem primaryItem;
+    std::map<std::string, std::string> modules;
+    package::LayerDir layerDir;
     std::optional<package::TempLayerDir> tempLayerDir;
-    api::types::v1::RepositoryCacheLayersItem cachedItem;
-    std::optional<ExtensionRuntimeLayerInfo> extensionOf;
+    std::optional<LayerExtensionInfo> extensionOf;
 };
 
-}; // namespace linglong::runtime
+class UnresolvedLayer
+{
+public:
+    UnresolvedLayer(const UnresolvedLayer &) = delete;
+    UnresolvedLayer &operator=(const UnresolvedLayer &) = delete;
+    UnresolvedLayer(UnresolvedLayer &&) = default;
+    UnresolvedLayer &operator=(UnresolvedLayer &&) = default;
+
+    static utils::error::Result<UnresolvedLayer>
+    create(package::Reference ref,
+           const repo::OSTreeRepo &repository,
+           const std::optional<std::map<std::string, std::string>> &modules = std::nullopt);
+
+    utils::error::Result<ResolvedLayer>
+    resolve(const repo::OSTreeRepo &repository,
+            const std::optional<std::vector<std::string>> &includeModules = std::nullopt,
+            const std::optional<std::vector<std::string>> &excludeModules = std::nullopt,
+            bool allowTemporaryMerge = false) const;
+
+    const package::Reference &getReference() const noexcept { return reference; }
+
+    const api::types::v1::RepositoryCacheLayersItem &getPrimaryItem() const noexcept
+    {
+        return primaryItem;
+    }
+
+    void setExtensionInfo(LayerExtensionInfo info) { extensionOf = std::move(info); }
+
+    const std::optional<LayerExtensionInfo> &getExtensionInfo() const noexcept
+    {
+        return extensionOf;
+    }
+
+private:
+    UnresolvedLayer(package::Reference ref,
+                    api::types::v1::RepositoryCacheLayersItem primary,
+                    std::optional<std::map<std::string, std::string>> recorded);
+
+    package::Reference reference;
+    api::types::v1::RepositoryCacheLayersItem primaryItem;
+    std::optional<std::map<std::string, std::string>> recordedModules;
+    std::optional<LayerExtensionInfo> extensionOf;
+};
+
+} // namespace linglong::runtime

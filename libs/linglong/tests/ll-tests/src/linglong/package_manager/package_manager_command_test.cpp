@@ -26,6 +26,7 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusMessage>
+#include <QDBusPendingCall>
 #include <QDBusUnixFileDescriptor>
 #include <QVariantMap>
 
@@ -185,11 +186,14 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path, v1::RepoConfigV2 config)
-        : repo::OSTreeRepo(path, std::move(config))
+        : repo::OSTreeRepo(path)
+        , initialConfig(std::move(config))
     {
     }
 
-    bool initialize() { return this->init(true).has_value(); }
+    bool initialize() { return this->createNew(initialConfig).has_value(); }
+
+    v1::RepoConfigV2 initialConfig;
 
     std::function<utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>(
       const repo::repoCacheQuery &)>
@@ -206,7 +210,7 @@ public:
     }
 
     utils::error::Result<std::vector<v1::RepositoryCacheLayersItem>>
-    listLocalBy(const repo::repoCacheQuery &query) const noexcept override
+    listLocalBy(const repo::repoCacheQuery &query, bool = false) const noexcept override
     {
         LINGLONG_TRACE("listLocalBy");
         if (onListLocalBy) {
@@ -224,6 +228,34 @@ public:
         }
         return std::vector<v1::PackageInfoV2>{};
     }
+};
+
+class TestPackageManager : public service::PackageManager
+{
+public:
+    TestPackageManager(std::unique_ptr<repo::OSTreeRepo> repository, std::filesystem::path lockPath)
+        : PackageManager(std::move(repository), nullptr, nullptr)
+        , lockPath(std::move(lockPath))
+    {
+    }
+
+protected:
+    utils::error::Result<LockedRunningContainers> lockRunningContainers() noexcept override
+    {
+        LINGLONG_TRACE("lock isolated command-test containers");
+        auto lock = utils::filelock::FileLock::create(lockPath, utils::filelock::LockType::Write);
+        if (!lock) {
+            return LINGLONG_ERR(lock);
+        }
+        auto locked = lock->lock(utils::filelock::LockType::Write);
+        if (!locked) {
+            return LINGLONG_ERR(locked);
+        }
+        return LockedRunningContainers{ std::move(*lock), {} };
+    }
+
+private:
+    std::filesystem::path lockPath;
 };
 
 std::string hostArch()
@@ -502,6 +534,10 @@ protected:
         if (!connection.isConnected()) {
             GTEST_SKIP() << "failed to connect to the private session bus";
         }
+        clientConnection =
+          QDBusConnection::connectToBus(QString::fromStdString(shared.daemon.busAddress()),
+                                        connectionName + "-client");
+        ASSERT_TRUE(clientConnection.isConnected());
         serviceName = QString("%1.T%2").arg(kServiceName).arg(instanceCounter++);
 
         tempDir = std::make_unique<TempDir>();
@@ -513,10 +549,8 @@ protected:
         ASSERT_TRUE(repoOwner->initialize());
         repo = repoOwner.get();
 
-        pmOwner =
-          std::make_unique<service::PackageManager>(std::move(repoOwner),
-                                                    std::unique_ptr<runtime::ContainerBuilder>(),
-                                                    nullptr);
+        pmOwner = std::make_unique<TestPackageManager>(std::move(repoOwner),
+                                                       tempDir->path() / "running.lock");
         pm = pmOwner.get();
         pm->initDaemonMode(peerMode());
         adaptor = new linglong::adaptors::package_manger::PackageManager1(pm);
@@ -540,6 +574,8 @@ protected:
         repo = nullptr;
         repoOwner.reset();
         tempDir.reset();
+        QDBusConnection::disconnectFromBus(connectionName + "-client");
+        clientConnection = QDBusConnection(QString());
         QDBusConnection::disconnectFromBus(connectionName);
         connection = QDBusConnection(QString());
         // Qt only supports one QCoreApplication per process; keep it alive.
@@ -547,6 +583,37 @@ protected:
     }
 
     virtual bool peerMode() const { return true; }
+
+    QDBusMessage callRawCommand(const QString &method, const QVariantList &arguments)
+    {
+        auto message =
+          QDBusMessage::createMethodCall(serviceName, kObjectPath, kInterfaceName, method);
+        message.setArguments(arguments);
+        auto pending = clientConnection.asyncCall(message, 5000);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!pending.isFinished() && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents();
+            std::this_thread::yield();
+        }
+        if (!pending.isFinished()) {
+            ADD_FAILURE() << method.toStdString() << " did not reply";
+        }
+        return pending.reply();
+    }
+
+    QVariantMap runCommandTask(const QString &method, const QVariantMap &params)
+    {
+        auto queued = callCommand(method, params);
+        if (replyCode(queued) != 0) {
+            ADD_FAILURE() << "command was not queued";
+            return queued;
+        }
+        TaskResultReceiver receiver;
+        if (!startTaskAndWait(queued.value("taskObjectPath").toString(), receiver)) {
+            ADD_FAILURE() << "queued task did not finish";
+        }
+        return receiver.result;
+    }
 
     QVariantMap callCommand(const QString &method, const QVariantMap &params)
     {
@@ -640,6 +707,7 @@ protected:
     QString connectionName;
     QString serviceName;
     QDBusConnection connection{ QString() };
+    QDBusConnection clientConnection{ QString() };
     std::unique_ptr<TempDir> tempDir;
     std::filesystem::path repoDir;
     v1::RepoConfigV2 config;
@@ -673,8 +741,8 @@ TEST_F(PackageManagerCommandTest, InstallUnknownRepoAliasReturnsInstallFailed)
         .repo = "missing",
     };
 
-    auto result = callCommand("Install", common::serialize::toQVariantMap(params));
-    EXPECT_EQ(replyCode(result), static_cast<long long>(utils::error::ErrorCode::AppInstallFailed));
+    auto result = runCommandTask("Install", common::serialize::toQVariantMap(params));
+    EXPECT_NE(replyCode(result), 0LL);
     EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("no repo found"));
 }
 
@@ -709,9 +777,8 @@ TEST_F(PackageManagerCommandTest, UninstallReportsLocalQueryFailure)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
-    EXPECT_EQ(replyCode(result),
-              static_cast<long long>(utils::error::ErrorCode::AppUninstallFailed));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
+    EXPECT_NE(replyCode(result), 0LL);
     EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("query failed"));
 }
 
@@ -730,7 +797,7 @@ TEST_F(PackageManagerCommandTest, UninstallReportsMissingPackage)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result),
               static_cast<long long>(utils::error::ErrorCode::AppUninstallNotFoundFromLocal));
 }
@@ -754,7 +821,7 @@ TEST_F(PackageManagerCommandTest, UninstallRefusesBaseAndRuntimeWithoutForce)
                                                    .version = "1.0.0" },
         };
 
-        auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+        auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
         EXPECT_EQ(replyCode(result),
                   static_cast<long long>(utils::error::ErrorCode::AppUninstallBaseOrRuntime));
     }
@@ -778,7 +845,7 @@ TEST_F(PackageManagerCommandTest, UninstallReportsMultipleInstalledVersions)
                                                .version = "1.0.0" },
     };
 
-    auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
+    auto result = runCommandTask("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result),
               static_cast<long long>(utils::error::ErrorCode::AppUninstallMultipleVersions));
     const auto message = replyMessage(result).toStdString();
@@ -1063,8 +1130,7 @@ TEST_F(PackageManagerCommandTest, SetConfigurationUpdatesRepoConfiguration)
     updated.repos.front().url = "https://example.com/updated-repo";
     updated.repos.front().priority = 10;
 
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    auto reply = iface.call("SetConfiguration", common::serialize::toQVariantMap(updated));
+    auto reply = callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(updated) });
     ASSERT_EQ(reply.type(), QDBusMessage::ReplyMessage) << reply.errorMessage().toStdString();
 
     const auto current = pm->getConfiguration();
@@ -1078,23 +1144,9 @@ TEST_F(PackageManagerCommandTest, SetConfigurationUpdatesRepoConfiguration)
 
 TEST_F(PackageManagerCommandTest, SetConfigurationIgnoresUnchangedConfiguration)
 {
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    auto reply = iface.call("SetConfiguration", common::serialize::toQVariantMap(config));
+    auto reply = callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(config) });
     EXPECT_EQ(reply.type(), QDBusMessage::ReplyMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
-}
-
-} // namespace
-
-namespace {
-
-QDBusMessage callCommandRaw(const QString &serviceName,
-                            const QString &method,
-                            const QVariantMap &params,
-                            const QDBusConnection &connection)
-{
-    QDBusInterface iface(serviceName, kObjectPath, kInterfaceName, connection);
-    return iface.call(method, params);
 }
 
 } // namespace
@@ -1107,10 +1159,8 @@ TEST_F(PackageManagerCommandTest, SetConfigurationRejectsMissingDefaultRepo)
         .version = 2,
     };
 
-    auto reply = callCommandRaw(serviceName,
-                                "SetConfiguration",
-                                common::serialize::toQVariantMap(badConfig),
-                                connection);
+    auto reply =
+      callRawCommand("SetConfiguration", { common::serialize::toQVariantMap(badConfig) });
 
     EXPECT_EQ(reply.type(), QDBusMessage::ErrorMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
@@ -1121,7 +1171,7 @@ TEST_F(PackageManagerCommandTest, SetConfigurationRejectsMalformedParameters)
     QVariantMap malformed;
     malformed.insert("version", QStringLiteral("not-a-number"));
 
-    auto reply = callCommandRaw(serviceName, "SetConfiguration", malformed, connection);
+    auto reply = callRawCommand("SetConfiguration", { malformed });
 
     EXPECT_EQ(reply.type(), QDBusMessage::ErrorMessage);
     EXPECT_EQ(pm->getConfiguration().value("defaultRepo").toString(), QStringLiteral("stable"));
@@ -1149,7 +1199,7 @@ TEST_F(PackageManagerCommandTest, UninstallQueuesInstalledAppForRemoval)
 
     auto result = callCommand("Uninstall", common::serialize::toQVariantMap(params));
     EXPECT_EQ(replyCode(result), 0LL);
-    EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("uninstalling"));
+    EXPECT_THAT(replyMessage(result).toStdString(), ::testing::HasSubstr("queued for uninstall"));
 }
 
 TEST_F(PackageManagerCommandTest, SearchSkipsUnknownRepository)

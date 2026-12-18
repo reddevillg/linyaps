@@ -110,7 +110,7 @@ class MockRepo : public repo::OSTreeRepo
 {
 public:
     MockRepo(const std::filesystem::path &path)
-        : repo::OSTreeRepo(path, makeConfig())
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -122,11 +122,7 @@ public:
                 getModuleList,
                 (const package::Reference &ref),
                 (override, const, noexcept));
-    MOCK_METHOD(utils::error::Result<void>, prune, (), (override));
-    MOCK_METHOD(utils::error::Result<void>, mergeModules, (), (override, const, noexcept));
-
-private:
-    static api::types::v1::RepoConfigV2 makeConfig() { return makeRepoConfig(); }
+    MOCK_METHOD(utils::error::Result<void>, prune, (), (override, noexcept));
 };
 
 TEST(BuilderCommands, SetConfigGetConfigRoundTrip)
@@ -179,7 +175,7 @@ TEST(BuilderCommands, CmdRemoveAppWithValidRefRemovesLayerAndClearsModules)
     const auto repoDir = dir.path() / "repo";
     std::filesystem::create_directories(repoDir);
 
-    auto created = repo::OSTreeRepo::create(repoDir, makeRepoConfig());
+    auto created = repo::OSTreeRepo::loadOrCreate(repoDir, makeRepoConfig());
     ASSERT_TRUE(created.has_value()) << created.error().message();
     auto repo = std::move(*created);
 
@@ -201,8 +197,6 @@ TEST(BuilderCommands, CmdRemoveAppSkipsInvalidRef)
 {
     TempDir dir;
     MockRepo repo(dir.path());
-
-    EXPECT_CALL(repo, mergeModules()).WillOnce(Return(utils::error::Result<void>{}));
 
     auto result = linglong::builder::cmdRemoveApp(repo, { "not a valid ref" }, false);
     EXPECT_TRUE(result.has_value());

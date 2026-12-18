@@ -21,6 +21,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -85,7 +86,7 @@ protected:
     {
         const auto repoRoot = tempDir.path() / "repo-root";
         ASSERT_TRUE(fs::create_directories(repoRoot));
-        auto created = OSTreeRepo::create(repoRoot, createRepoConfig());
+        auto created = OSTreeRepo::loadOrCreate(repoRoot, createRepoConfig());
         ASSERT_TRUE(created) << created.error().message();
         repo = std::move(*created);
 
@@ -106,8 +107,11 @@ protected:
         ASSERT_TRUE(reference) << reference.error().message();
         ref = std::move(*reference);
 
+        auto importedItem = repo->getLayerItem(*ref, "binary");
+        ASSERT_TRUE(importedItem) << importedItem.error().message();
+
         layersDir = repoRoot / "layers";
-        deployedPath = layersDir / imported->commit;
+        deployedPath = layersDir / importedItem->commit;
         legacyLayerDir =
           layersDir / info.channel / info.id / info.version / info.arch.front() / "binary";
     }
@@ -136,8 +140,7 @@ protected:
 TEST_F(RepoTest, resolveDesktopFileExportPathUsesOverlayWhenPresent)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     const auto defaultDesktopPath = tempDir.path() / "entries/share/applications/org.test.desktop";
     const auto overlayDesktopPath =
@@ -158,8 +161,7 @@ TEST_F(RepoTest, resolveDesktopFileExportPathUsesOverlayWhenPresent)
 TEST_F(RepoTest, resolveEntryExportPathMapsLegacySystemdUserPath)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     EXPECT_EQ(ostreeRepo->resolveEntryExportPath("share/systemd/user/test.service", false),
               tempDir.path() / "entries/lib/systemd/user/test.service");
@@ -168,14 +170,13 @@ TEST_F(RepoTest, resolveEntryExportPathMapsLegacySystemdUserPath)
 TEST_F(RepoTest, resolveEntryExportPathSkipsLegacySystemdUserWhenLibPathPreferred)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     EXPECT_TRUE(
       ostreeRepo->resolveEntryExportPath("share/systemd/user/test.service", true).empty());
 }
 
-TEST_F(RepoTest, createPersistsConfigAndBootstrapsRepoArtifacts)
+TEST_F(RepoTest, loadOrCreatePersistsConfigAndBootstrapsRepoArtifacts)
 {
     TempDir tempDir;
 
@@ -184,7 +185,7 @@ TEST_F(RepoTest, createPersistsConfigAndBootstrapsRepoArtifacts)
 
     auto config = createRepoConfig();
     ScopedUmask scopedUmask{ 0022 };
-    auto repo = OSTreeRepo::create(repoRoot, config);
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, config);
     ASSERT_TRUE(repo.has_value()) << repo.error().message();
 
     EXPECT_TRUE(fs::exists(repoRoot / "config.yaml"));
@@ -208,13 +209,17 @@ TEST_F(RepoTest, createPersistsConfigAndBootstrapsRepoArtifacts)
 
     auto loaded = OSTreeRepo::loadFromPath(repoRoot);
     EXPECT_TRUE(loaded.has_value()) << loaded.error().message();
+
+    auto fallbackConfig = createRepoConfig("fallback", "fallback", "https://example.com/fallback");
+    auto loadedOrCreated = OSTreeRepo::loadOrCreate(repoRoot, fallbackConfig);
+    ASSERT_TRUE(loadedOrCreated.has_value()) << loadedOrCreated.error().message();
+    EXPECT_EQ((*loadedOrCreated)->getConfig().defaultRepo, config.defaultRepo);
 }
 
 TEST_F(RepoTest, exportLayerSignDataExportsWhitelistedPathForEveryLayerKindAndModule)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
     ostreeRepo->wrapShouldExportSignDataFunc = []() -> utils::error::Result<bool> {
         return true;
     };
@@ -263,8 +268,7 @@ TEST_F(RepoTest, exportLayerSignDataExportsWhitelistedPathForEveryLayerKindAndMo
 TEST_F(RepoTest, exportLayerSignDataSkipsPathNotInWhitelist)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
     ostreeRepo->wrapShouldExportSignDataFunc = []() -> utils::error::Result<bool> {
         return false;
     };
@@ -289,8 +293,7 @@ TEST_F(RepoTest, exportLayerSignDataSkipsPathNotInWhitelist)
 TEST_F(RepoTest, exportLayerSignDataPropagatesWhitelistError)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
     ostreeRepo->wrapShouldExportSignDataFunc = []() -> utils::error::Result<bool> {
         LINGLONG_TRACE("mock invalid export config");
         return LINGLONG_ERR("invalid export config");
@@ -310,15 +313,19 @@ TEST_F(RepoTest, exportLayerSignDataPropagatesWhitelistError)
 TEST_F(RepoTest, unexportAppEntriesRemovesSelectedModulesAndPreservesLayerSignData)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
+    std::ofstream(tempDir.path() / "states.json")
+      << nlohmann::json(api::types::v1::RepositoryCache{ .config = createRepoConfig(),
+                                                         .layers = {},
+                                                         .llVersion = "test",
+                                                         .version = "3" });
+    ASSERT_TRUE(ostreeRepo->loadCache());
     ostreeRepo->wrapShouldExportSignDataFunc = []() -> utils::error::Result<bool> {
         return true;
     };
 
     const auto entriesDir = tempDir.path() / "entries";
     const std::array<std::string, 2> commits{ "binary-commit", "develop-commit" };
-    std::vector<std::filesystem::path> layerDirs;
     std::vector<api::types::v1::RepositoryCacheLayersItem> items;
 
     for (const auto &commit : commits) {
@@ -342,11 +349,10 @@ TEST_F(RepoTest, unexportAppEntriesRemovesSelectedModulesAndPreservesLayerSignDa
         fs::create_directories(entriesDir / "share/applications");
         fs::create_symlink(source / "share/applications" / (commit + ".desktop"),
                            entriesDir / "share/applications" / (commit + ".desktop"));
-        layerDirs.emplace_back(std::move(layerDir));
         items.emplace_back(std::move(item));
     }
 
-    auto appEntriesUnexported = ostreeRepo->unexportAppEntries(entriesDir, { layerDirs.front() });
+    auto appEntriesUnexported = ostreeRepo->unexportAppEntries(entriesDir, { items.front() });
     ASSERT_TRUE(appEntriesUnexported.has_value()) << appEntriesUnexported.error().message();
     EXPECT_FALSE(
       fs::exists(entriesDir / "share/applications" / (items.front().commit + ".desktop")));
@@ -356,7 +362,7 @@ TEST_F(RepoTest, unexportAppEntriesRemovesSelectedModulesAndPreservesLayerSignDa
           fs::exists(entriesDir / "share/deepin-elf-verify" / item.commit / ".elfsign/signature"));
     }
 
-    appEntriesUnexported = ostreeRepo->unexportAppEntries(entriesDir, { layerDirs.back() });
+    appEntriesUnexported = ostreeRepo->unexportAppEntries(entriesDir, { items.back() });
     ASSERT_TRUE(appEntriesUnexported.has_value()) << appEntriesUnexported.error().message();
     EXPECT_FALSE(
       fs::exists(entriesDir / "share/applications" / (items.back().commit + ".desktop")));
@@ -371,8 +377,7 @@ TEST_F(RepoTest, unexportAppEntriesRemovesSelectedModulesAndPreservesLayerSignDa
 TEST_F(RepoTest, exportAppEntriesDoesNotExportElfVerificationDataAgain)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     const std::string commit = "app-commit";
     const auto source = tempDir.path() / "layers" / commit / "entries";
@@ -394,15 +399,12 @@ TEST_F(RepoTest, exportAppEntriesDoesNotExportElfVerificationDataAgain)
     EXPECT_FALSE(fs::exists(tempDir.path() / "entries/share/deepin-elf-verify"));
 }
 
-TEST_F(RepoTest, exportAppEntriesExportsBinaryWrapperWithoutEntriesDir)
+TEST_F(RepoTest, exportAppEntriesLeavesCommandExportToTheAppView)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     const std::string commit = "no-entries-commit";
-    // Create the layer dir but no entries subtree: the white-listed entries export
-    // must early-return, but the appid binary wrapper must still be exported.
     fs::create_directories(tempDir.path() / "layers" / commit);
 
     api::types::v1::RepositoryCacheLayersItem item{
@@ -419,12 +421,7 @@ TEST_F(RepoTest, exportAppEntriesExportsBinaryWrapperWithoutEntriesDir)
     auto result = ostreeRepo->exportAppEntries(tempDir.path() / "entries", item);
     ASSERT_TRUE(result.has_value()) << result.error().message();
 
-    // The wrapper is generated even though the layer has no entries directory.
-    auto binDir = tempDir.path() / "entries" / "bin";
-    EXPECT_TRUE(fs::exists(binDir / "com.example.noentries"));
-    EXPECT_TRUE(fs::is_symlink(binDir / "com.example.noentries"));
-    EXPECT_TRUE(
-      fs::exists(binDir / "apps" / "com.example.noentries" / "bin" / "com.example.noentries"));
+    EXPECT_FALSE(fs::exists(tempDir.path() / "entries" / "bin" / "com.example.noentries"));
 }
 
 TEST_F(RepoTest, moduleMergesUseBinaryInfo)
@@ -435,7 +432,7 @@ TEST_F(RepoTest, moduleMergesUseBinaryInfo)
 
     auto repoRoot = tempDir.path() / "repo-root";
     ASSERT_TRUE(fs::create_directories(repoRoot));
-    auto repo = OSTreeRepo::create(repoRoot, createRepoConfig());
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, createRepoConfig());
     ASSERT_TRUE(repo.has_value()) << repo.error().message();
 
     auto makeInfo = [](std::string module) {
@@ -454,20 +451,24 @@ TEST_F(RepoTest, moduleMergesUseBinaryInfo)
     std::ofstream(developDir.path() / "info.json") << nlohmann::json(developInfo).dump();
     std::ofstream(binaryDir.path() / "info.json") << nlohmann::json(binaryInfo).dump();
 
-    auto importedDevelop = repo->get()->importLayerDir(package::LayerDir{ developDir.path() });
-    ASSERT_TRUE(importedDevelop.has_value()) << importedDevelop.error().message();
+    auto ref = package::Reference::fromPackageInfo(binaryInfo);
+    ASSERT_TRUE(ref.has_value()) << ref.error().message();
+
+    ASSERT_TRUE(repo->get()->importLayerDirs({ { package::LayerDir{ developDir.path() }, {} },
+                                               { package::LayerDir{ binaryDir.path() }, {} } }));
+    auto importedDevelop = repo->get()->getLayerItem(*ref, "develop");
+    ASSERT_TRUE(importedDevelop) << importedDevelop.error().message();
     EXPECT_FALSE(importedDevelop->commit.empty());
     EXPECT_EQ(importedDevelop->info.packageInfoV2Module, "develop");
     EXPECT_EQ(importedDevelop->repo, "local");
-    auto importedBinary = repo->get()->importLayerDir(package::LayerDir{ binaryDir.path() });
-    ASSERT_TRUE(importedBinary.has_value()) << importedBinary.error().message();
+
+    auto importedBinary = repo->get()->getLayerItem(*ref, "binary");
+    ASSERT_TRUE(importedBinary) << importedBinary.error().message();
     EXPECT_FALSE(importedBinary->commit.empty());
     EXPECT_EQ(importedBinary->info.packageInfoV2Module, "binary");
     EXPECT_EQ(importedBinary->repo, "local");
 
-    auto ref = package::Reference::fromPackageInfo(binaryInfo);
-    ASSERT_TRUE(ref.has_value()) << ref.error().message();
-    ASSERT_FALSE(fs::exists(repoRoot / "merged"));
+    ASSERT_TRUE(fs::exists(repoRoot / "merged"));
     fs::path temporaryMergedPath;
     {
         auto merged =
@@ -490,9 +491,7 @@ TEST_F(RepoTest, moduleMergesUseBinaryInfo)
     }
     EXPECT_FALSE(fs::exists(temporaryMergedPath));
 
-    auto mergeResult = repo->get()->mergeModules();
-    ASSERT_TRUE(mergeResult.has_value()) << mergeResult.error().message();
-    auto persistentMerged = repo->get()->getMergedModuleDir(*ref, false);
+    auto persistentMerged = repo->get()->getMergedModuleDir(*ref);
     ASSERT_TRUE(persistentMerged.has_value()) << persistentMerged.error().message();
     auto persistentMergedInfo = persistentMerged->info();
     ASSERT_TRUE(persistentMergedInfo.has_value()) << persistentMergedInfo.error().message();
@@ -506,7 +505,7 @@ TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
         TempDir tempDir;
         const auto repoRoot = tempDir.path() / "repo-root";
         ASSERT_TRUE(fs::create_directories(repoRoot));
-        auto repo = OSTreeRepo::create(repoRoot, createRepoConfig());
+        auto repo = OSTreeRepo::loadOrCreate(repoRoot, createRepoConfig());
         ASSERT_TRUE(repo) << repo.error().message();
 
         auto importModule = [&](const std::string &channel, const std::string &module) {
@@ -524,27 +523,37 @@ TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
             std::ofstream(directory / "info.json") << nlohmann::json(info).dump();
             std::ofstream(directory / "files" / name) << name;
 
-            auto imported = repo->get()->importLayerDir(package::LayerDir(directory));
-            ASSERT_TRUE(imported) << imported.error().message();
+            return repo->get()->importLayerDir(package::LayerDir(directory));
         };
 
-        importModule("main", "binary");
-        importModule("main", "develop");
-        importModule("testing", "locale");
+        ASSERT_TRUE(importModule("main", "binary"));
+        ASSERT_TRUE(importModule("main", "develop"));
         if (otherChannelHasMainModule) {
-            importModule("testing", "binary");
-            importModule("testing", "develop");
+            ASSERT_TRUE(importModule("testing", "binary"));
+            ASSERT_TRUE(importModule("testing", "locale"));
+            const auto testingRef =
+              package::Reference::parse("testing:org.test.merge/1.0.0/x86_64").value();
+            ASSERT_TRUE(repo->get()->activateReference(testingRef));
+            ASSERT_TRUE(importModule("testing", "develop"));
+            ASSERT_TRUE(repo->get()->activateReference(testingRef));
+        } else {
+            auto imported = importModule("testing", "locale");
+            ASSERT_FALSE(imported);
+            EXPECT_THAT(imported.error().message(), testing::HasSubstr("main module"));
         }
 
         const auto mainRef = package::Reference::parse("main:org.test.merge/1.0.0/x86_64");
         ASSERT_TRUE(mainRef);
         fs::path mainMergedPath;
-        for (int merge = 0; merge < 2; ++merge) {
-            SCOPED_TRACE(merge);
-            auto merged = repo->get()->mergeModules();
-            ASSERT_TRUE(merged) << merged.error().message();
+        for (int reload = 0; reload < 2; ++reload) {
+            SCOPED_TRACE(reload);
+            if (reload != 0) {
+                repo->reset();
+                repo = OSTreeRepo::loadFromPath(repoRoot);
+                ASSERT_TRUE(repo) << repo.error().message();
+            }
 
-            auto mainLayer = repo->get()->getMergedModuleDir(*mainRef, false);
+            auto mainLayer = repo->get()->getMergedModuleDir(*mainRef);
             ASSERT_TRUE(mainLayer) << mainLayer.error().message();
             EXPECT_TRUE(fs::exists(mainLayer->path() / "files/main-binary"));
             EXPECT_TRUE(fs::exists(mainLayer->path() / "files/main-develop"));
@@ -556,7 +565,7 @@ TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
             ASSERT_TRUE(mainInfo) << mainInfo.error().message();
             EXPECT_EQ(mainInfo->channel, "main");
             EXPECT_EQ(mainInfo->packageInfoV2Module, "binary");
-            if (merge == 0) {
+            if (reload == 0) {
                 mainMergedPath = mainLayer->path();
             } else {
                 EXPECT_EQ(mainLayer->path(), mainMergedPath);
@@ -565,7 +574,7 @@ TEST_F(RepoTest, moduleMergesKeepChannelsSeparate)
             if (otherChannelHasMainModule) {
                 auto testingRef = package::Reference::parse("testing:org.test.merge/1.0.0/x86_64");
                 ASSERT_TRUE(testingRef);
-                auto testingLayer = repo->get()->getMergedModuleDir(*testingRef, false);
+                auto testingLayer = repo->get()->getMergedModuleDir(*testingRef);
                 ASSERT_TRUE(testingLayer) << testingLayer.error().message();
                 EXPECT_NE(testingLayer->path(), mainLayer->path());
                 EXPECT_TRUE(fs::exists(testingLayer->path() / "files/testing-binary"));
@@ -588,7 +597,7 @@ TEST_F(LegacyLayerRemovalTest, removeCleansLegacySymlinkLayout)
     ASSERT_TRUE(fs::create_directories(legacyLayerDir));
     replaceDeployedLayerWithSymlink(legacyLayerDir);
 
-    auto removed = repo->remove(*ref, "binary");
+    auto removed = repo->remove(*ref, { "binary" }, RemoveMode::Immediate);
     ASSERT_TRUE(removed) << removed.error().message();
 
     // the symlink and empty legacy directories are removed
@@ -603,7 +612,7 @@ TEST_F(LegacyLayerRemovalTest, removeRemovesLegacyLayerContent)
     std::ofstream(legacyLayerDir / "layer-content") << "data";
     replaceDeployedLayerWithSymlink(legacyLayerDir);
 
-    auto removed = repo->remove(*ref, "binary");
+    auto removed = repo->remove(*ref, { "binary" }, RemoveMode::Immediate);
     ASSERT_TRUE(removed) << removed.error().message();
 
     // legacy layer content is removed
@@ -617,7 +626,7 @@ TEST_F(LegacyLayerRemovalTest, removeCleansDanglingLegacySymlink)
     // the legacy target is missing
     replaceDeployedLayerWithSymlink(legacyLayerDir);
 
-    auto removed = repo->remove(*ref, "binary");
+    auto removed = repo->remove(*ref, { "binary" }, RemoveMode::Immediate);
     ASSERT_TRUE(removed) << removed.error().message();
 
     expectNotExist(deployedPath);
@@ -631,7 +640,7 @@ TEST_F(LegacyLayerRemovalTest, removeKeepsLegacyTargetOutsideLayers)
     std::ofstream(externalTarget / "layer-content") << "data";
     replaceDeployedLayerWithSymlink(externalTarget, false);
 
-    auto removed = repo->remove(*ref, "binary");
+    auto removed = repo->remove(*ref, { "binary" }, RemoveMode::Immediate);
     ASSERT_TRUE(removed) << removed.error().message();
 
     // the link is removed, but targets outside layers/ are kept
@@ -649,7 +658,7 @@ TEST_F(LegacyLayerRemovalTest, removeKeepsRelativeLegacyTargetOutsideLayers)
     std::ofstream(externalTarget / "layer-content") << "data";
     replaceDeployedLayerWithSymlink(externalTarget, true);
 
-    auto removed = repo->remove(*ref, "binary");
+    auto removed = repo->remove(*ref, { "binary" }, RemoveMode::Immediate);
     ASSERT_TRUE(removed) << removed.error().message();
 
     // the link is removed, but relative targets escaping layers/ are kept
@@ -659,7 +668,7 @@ TEST_F(LegacyLayerRemovalTest, removeKeepsRelativeLegacyTargetOutsideLayers)
     EXPECT_FALSE(ec) << ec.message();
 }
 
-TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
+TEST_F(RepoTest, loadOrCreatePrefersRepoLocalConfigOverFallbackConfig)
 {
     TempDir tempDir;
 
@@ -672,7 +681,7 @@ TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
     auto saved = saveConfig(repoLocalConfig, repoRoot / "config.yaml");
     ASSERT_TRUE(saved.has_value()) << saved.error().message();
 
-    auto repo = OSTreeRepo::create(repoRoot, fallbackConfig);
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, fallbackConfig);
     ASSERT_TRUE(repo.has_value()) << repo.error().message();
 
     EXPECT_EQ(repo->get()->getConfig().defaultRepo, "repo-local");
@@ -681,7 +690,63 @@ TEST_F(RepoTest, createPrefersRepoLocalConfigOverFallbackConfig)
     EXPECT_EQ(repo->get()->getConfig().repos.front().url, "https://example.com/repo-local");
 }
 
-TEST_F(RepoTest, createFailsWhenRepoLocalConfigIsInvalid)
+TEST_F(RepoTest, loadOrCreateSynchronizesCacheWithLocalConfig)
+{
+    TempDir tempDir;
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto initialConfig = createRepoConfig();
+    auto created = OSTreeRepo::loadOrCreate(repoRoot, initialConfig);
+    ASSERT_TRUE(created) << created.error().message();
+    created->reset();
+
+    auto localConfig = createRepoConfig("local", "local", "https://example.com/local");
+    ASSERT_TRUE(saveConfig(localConfig, repoRoot / "config.yaml"));
+
+    auto loaded = OSTreeRepo::loadOrCreate(repoRoot, initialConfig);
+    ASSERT_TRUE(loaded) << loaded.error().message();
+    EXPECT_EQ(nlohmann::json((*loaded)->getConfig()), nlohmann::json(localConfig));
+
+    auto cacheConfig = RepoCache::loadConfig(repoRoot / "states.json");
+    ASSERT_TRUE(cacheConfig) << cacheConfig.error().message();
+    EXPECT_EQ(nlohmann::json(*cacheConfig), nlohmann::json(localConfig));
+}
+
+TEST_F(RepoTest, loadOrCreateRestoresMissingOrInvalidLocalConfigFromCache)
+{
+    TempDir tempDir;
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto storedConfig = createRepoConfig("stored", "stored", "https://example.com/stored");
+    auto created = OSTreeRepo::loadOrCreate(repoRoot, storedConfig);
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    created->reset();
+    auto initialConfig = createRepoConfig("initial", "initial", "https://example.com/initial");
+
+    for (const bool invalidConfig : { false, true }) {
+        SCOPED_TRACE(invalidConfig);
+        ASSERT_TRUE(fs::remove(repoRoot / "config.yaml"));
+        if (invalidConfig) {
+            std::ofstream(repoRoot / "config.yaml") << "invalid: [yaml";
+        }
+
+        auto loaded = OSTreeRepo::loadOrCreate(repoRoot, initialConfig);
+        ASSERT_TRUE(loaded.has_value()) << loaded.error().message();
+        EXPECT_EQ(nlohmann::json((*loaded)->getConfig()), nlohmann::json(storedConfig));
+
+        auto restoredConfig = loadConfig(repoRoot / "config.yaml");
+        ASSERT_TRUE(restoredConfig.has_value()) << restoredConfig.error().message();
+        EXPECT_EQ(nlohmann::json(*restoredConfig), nlohmann::json(storedConfig));
+
+        auto cacheConfig = RepoCache::loadConfig(repoRoot / "states.json");
+        ASSERT_TRUE(cacheConfig) << cacheConfig.error().message();
+        EXPECT_EQ(nlohmann::json(*cacheConfig), nlohmann::json(storedConfig));
+    }
+}
+
+TEST_F(RepoTest, loadOrCreateUsesInitialConfigForNewRepoWhenLocalConfigIsInvalid)
 {
     TempDir tempDir;
 
@@ -691,12 +756,16 @@ TEST_F(RepoTest, createFailsWhenRepoLocalConfigIsInvalid)
     std::ofstream(repoRoot / "config.yaml") << "invalid: [yaml";
 
     auto fallbackConfig = createRepoConfig("fallback", "fallback", "https://example.com/fallback");
-    auto repo = OSTreeRepo::create(repoRoot, fallbackConfig);
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, fallbackConfig);
 
-    EXPECT_FALSE(repo.has_value());
+    ASSERT_TRUE(repo.has_value()) << repo.error().message();
+    EXPECT_EQ((*repo)->getConfig().defaultRepo, fallbackConfig.defaultRepo);
+    auto saved = loadConfig(repoRoot / "config.yaml");
+    ASSERT_TRUE(saved.has_value()) << saved.error().message();
+    EXPECT_EQ(saved->defaultRepo, fallbackConfig.defaultRepo);
 }
 
-TEST_F(RepoTest, createRejectsInvalidFallbackConfigWhenRepoLocalConfigMissing)
+TEST_F(RepoTest, loadOrCreateRejectsInvalidInitialConfigWhenRepoLocalConfigMissing)
 {
     TempDir tempDir;
 
@@ -705,13 +774,13 @@ TEST_F(RepoTest, createRejectsInvalidFallbackConfigWhenRepoLocalConfigMissing)
 
     auto invalidConfig =
       api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto repo = OSTreeRepo::create(repoRoot, invalidConfig);
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, invalidConfig);
 
     EXPECT_FALSE(repo.has_value());
     EXPECT_FALSE(fs::exists(repoRoot / "config.yaml"));
 }
 
-TEST_F(RepoTest, loadFromPathFailsWhenCacheIsMissingButCreateCanRepairIt)
+TEST_F(RepoTest, MissingCacheIsRebuiltByLoadOrCreate)
 {
     TempDir tempDir;
 
@@ -719,7 +788,7 @@ TEST_F(RepoTest, loadFromPathFailsWhenCacheIsMissingButCreateCanRepairIt)
     ASSERT_TRUE(fs::create_directories(repoRoot));
 
     auto config = createRepoConfig();
-    auto created = OSTreeRepo::create(repoRoot, config);
+    auto created = OSTreeRepo::loadOrCreate(repoRoot, config);
     ASSERT_TRUE(created.has_value()) << created.error().message();
 
     std::error_code ec;
@@ -730,9 +799,42 @@ TEST_F(RepoTest, loadFromPathFailsWhenCacheIsMissingButCreateCanRepairIt)
     auto loaded = OSTreeRepo::loadFromPath(repoRoot);
     EXPECT_FALSE(loaded.has_value());
 
-    auto repaired = OSTreeRepo::create(repoRoot, config);
-    ASSERT_TRUE(repaired.has_value()) << repaired.error().message();
+    auto recovered = OSTreeRepo::loadOrCreate(repoRoot, config);
+    ASSERT_TRUE(recovered.has_value()) << recovered.error().message();
     EXPECT_TRUE(fs::exists(repoRoot / "states.json"));
+}
+
+TEST_F(RepoTest, ExistingCacheWithoutOstreeIsPreserved)
+{
+    TempDir tempDir;
+    auto root = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(root));
+    auto created = OSTreeRepo::loadOrCreate(root, createRepoConfig());
+    ASSERT_TRUE(created);
+    created->reset();
+    std::ifstream input(root / "states.json");
+    const std::string original(std::istreambuf_iterator<char>(input), {});
+    ASSERT_TRUE(fs::remove_all(root / "repo"));
+    EXPECT_FALSE(OSTreeRepo::loadOrCreate(root, createRepoConfig()));
+    std::ifstream after(root / "states.json");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(after), {}), original);
+    EXPECT_FALSE(fs::exists(root / "repo"));
+}
+
+TEST_F(RepoTest, ExistingRepoWithoutConfigSourcesDoesNotUseInitialConfig)
+{
+    TempDir tempDir;
+    auto repoRoot = tempDir.path() / "repo-root";
+    ASSERT_TRUE(fs::create_directories(repoRoot));
+
+    auto config = createRepoConfig();
+    auto created = OSTreeRepo::loadOrCreate(repoRoot, config);
+    ASSERT_TRUE(created.has_value()) << created.error().message();
+    created->reset();
+    ASSERT_TRUE(fs::remove(repoRoot / "states.json"));
+    ASSERT_TRUE(fs::remove(repoRoot / "config.yaml"));
+
+    EXPECT_FALSE(OSTreeRepo::loadOrCreate(repoRoot, config));
 }
 
 TEST_F(RepoTest, exportDirRejectsDestinationsOutsideRoot)
@@ -742,9 +844,7 @@ TEST_F(RepoTest, exportDirRejectsDestinationsOutsideRoot)
     const auto source = root / "src";
     const auto entries = root / "entries";
     fs::create_directories(source);
-    const auto config =
-      api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    MockOstreeRepo repo(root, config);
+    MockOstreeRepo repo(root);
     for (const auto &destination :
          { root / "outside", fs::path("../outside"), fs::path("share/../../outside") }) {
         SCOPED_TRACE(destination.string());
@@ -779,9 +879,7 @@ TEST_F(RepoTest, exportDirPreservesDesktopLocationsDuringRebuild)
             if ((existingLocations & 2) && (overlayEnabled || !(existingLocations & 1))) {
                 fs::create_symlink("missing-overlay", live / overlayPath);
             }
-            const auto config =
-              api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-            MockOstreeRepo repo(root, config);
+            MockOstreeRepo repo(root);
             repo.wrapGetOverlayShareDirFunc = [live, overlayEnabled]() {
                 return live / (overlayEnabled ? "apps/share" : "share");
             };
@@ -828,8 +926,7 @@ TEST_F(RepoTest, exportDir)
     std::string remoteRepoName = "repo";
 
     // 初始化配置和repo对象
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(repoPath, config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(repoPath);
 
     // 创建测试文件和目录结构，包括XDG标准文件
     fs::path srcDirPath = tempDir.path() / "src";
@@ -1062,8 +1159,7 @@ class OSTreeRepoMock : public repo::OSTreeRepo
 {
 public:
     OSTreeRepoMock(const std::filesystem::path &path)
-        : repo::OSTreeRepo(
-            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -1079,8 +1175,7 @@ public:
     using repo::OSTreeRepo::buildPullRefCandidates;
 
     OSTreeRepoAccessor()
-        : repo::OSTreeRepo(
-            "", api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo("")
     {
     }
 };
@@ -1402,8 +1497,7 @@ class OSTreeRepoMock : public repo::OSTreeRepo
 {
 public:
     OSTreeRepoMock(const std::filesystem::path &path)
-        : repo::OSTreeRepo(
-            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -1419,6 +1513,8 @@ public:
                 (),
                 (override, const, noexcept));
 };
+
+;
 
 TEST(OSTreeRepoTest, matchRemoteByPriority_SpecifiedRepo)
 {
@@ -1477,6 +1573,120 @@ TEST(OSTreeRepoTest, matchRemoteByPriority_NoRepoSpecified_Success)
     EXPECT_EQ(repoPackages.front().first.name, "repo1");
     EXPECT_EQ(repoPackages.front().second[0].id, "com.example.app");
     EXPECT_EQ(repoPackages.front().second[0].version, "1.0.0");
+}
+
+TEST(OSTreeRepoTest, ModuleSourcesUseTheWholeMatchedPriorityGroupWithoutLowerPriorityFallback)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    const api::types::v1::Repo first{ .name = "first", .priority = 10 };
+    const api::types::v1::Repo second{ .name = "second", .priority = 10 };
+    const api::types::v1::Repo lower{ .name = "lower", .priority = 0 };
+    EXPECT_CALL(mockRepo, getPriorityGroupedRepos())
+      .WillOnce(
+        Return(std::vector<std::vector<api::types::v1::Repo>>{ { first, second }, { lower } }));
+    api::types::v1::PackageInfoV2 binary{ .arch = { "x86_64" },
+                                          .channel = "main",
+                                          .id = "app",
+                                          .packageInfoV2Module = "binary",
+                                          .version = "1.0.0" };
+    auto develop = binary;
+    develop.packageInfoV2Module = "develop";
+    EXPECT_CALL(mockRepo,
+                searchRemote(_, testing::Field(&api::types::v1::Repo::name, "first"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ binary }));
+    EXPECT_CALL(mockRepo,
+                searchRemote(_, testing::Field(&api::types::v1::Repo::name, "second"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ develop }));
+    EXPECT_CALL(mockRepo, searchRemote(_, testing::Field(&api::types::v1::Repo::name, "lower"), _))
+      .Times(0);
+    const auto ref = package::Reference::parse("main:app/1.0.0/x86_64").value();
+    auto candidates =
+      mockRepo.matchRemoteByPriority(package::FuzzyReference::parse(ref.toString()).value());
+    ASSERT_TRUE(candidates);
+    const auto sources = candidates->getReferenceSources(ref, { "binary", "develop", "doc" });
+    ASSERT_EQ(sources.size(), 2);
+    EXPECT_EQ(sources.at("binary").name, "first");
+    EXPECT_EQ(sources.at("develop").name, "second");
+}
+
+TEST(OSTreeRepoTest, MissingPrimaryInTheMatchedGroupDoesNotSearchALowerGroup)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    const api::types::v1::Repo high{ .name = "high", .priority = 10 };
+    const api::types::v1::Repo low{ .name = "low", .priority = 0 };
+    EXPECT_CALL(mockRepo, getPriorityGroupedRepos())
+      .WillOnce(Return(std::vector<std::vector<api::types::v1::Repo>>{ { high }, { low } }));
+    const api::types::v1::PackageInfoV2 extra{ .arch = { "x86_64" },
+                                               .channel = "main",
+                                               .id = "app",
+                                               .kind = "app",
+                                               .packageInfoV2Module = "develop",
+                                               .version = "3.0.0" };
+    EXPECT_CALL(mockRepo,
+                searchRemote(_, testing::Field(&api::types::v1::Repo::name, "high"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ extra }));
+    EXPECT_CALL(mockRepo, searchRemote(_, testing::Field(&api::types::v1::Repo::name, "low"), _))
+      .Times(0);
+    auto result =
+      mockRepo.latestRemoteReference(package::FuzzyReference::parse("main:app").value());
+    ASSERT_FALSE(result);
+    EXPECT_THAT(result.error().message(), testing::HasSubstr("no primary module"));
+}
+
+TEST(OSTreeRepoTest, ExactReferenceLookupFiltersVersionsBeforeSelectingAGroup)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    const api::types::v1::Repo high{ .name = "high", .priority = 10 };
+    const api::types::v1::Repo low{ .name = "low", .priority = 0 };
+    EXPECT_CALL(mockRepo, getPriorityGroupedRepos())
+      .WillOnce(Return(std::vector<std::vector<api::types::v1::Repo>>{ { high }, { low } }));
+    api::types::v1::PackageInfoV2 extra{ .arch = { "x86_64" },
+                                         .channel = "main",
+                                         .id = "app",
+                                         .packageInfoV2Module = "develop",
+                                         .version = "1.0.0" };
+    auto newer = extra;
+    newer.version = "1.0.0.1";
+    EXPECT_CALL(mockRepo,
+                searchRemote(_, testing::Field(&api::types::v1::Repo::name, "high"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ newer }));
+    EXPECT_CALL(mockRepo, searchRemote(_, testing::Field(&api::types::v1::Repo::name, "low"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ extra }));
+    const auto ref = package::Reference::parse("main:app/1.0.0/x86_64").value();
+    auto result = mockRepo.matchRemoteReferenceByPriority(ref);
+    ASSERT_TRUE(result) << result.error().message();
+    auto source = result->getReferenceRepo(ref, "develop");
+    ASSERT_TRUE(source);
+    EXPECT_EQ(source->name, "low");
+}
+
+TEST(OSTreeRepoTest, ExactReferenceLookupKeepsAnExtraOnlyGroupWithoutLowerPriorityCompletion)
+{
+    TempDir tempDir;
+    OSTreeRepoMock mockRepo(tempDir.path());
+    const api::types::v1::Repo high{ .name = "high", .priority = 10 };
+    const api::types::v1::Repo low{ .name = "low", .priority = 0 };
+    EXPECT_CALL(mockRepo, getPriorityGroupedRepos())
+      .WillOnce(Return(std::vector<std::vector<api::types::v1::Repo>>{ { high }, { low } }));
+    const api::types::v1::PackageInfoV2 extra{ .arch = { "x86_64" },
+                                               .channel = "main",
+                                               .id = "app",
+                                               .packageInfoV2Module = "develop",
+                                               .version = "1.0.0" };
+    EXPECT_CALL(mockRepo,
+                searchRemote(_, testing::Field(&api::types::v1::Repo::name, "high"), true))
+      .WillOnce(Return(std::vector<api::types::v1::PackageInfoV2>{ extra }));
+    EXPECT_CALL(mockRepo, searchRemote(_, testing::Field(&api::types::v1::Repo::name, "low"), _))
+      .Times(0);
+    const auto ref = package::Reference::parse("main:app/1.0.0/x86_64").value();
+    auto result = mockRepo.matchRemoteReferenceByPriority(ref);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->getReferenceRepo(ref, "develop"));
+    EXPECT_FALSE(result->getReferenceRepo(ref, "binary"));
+    EXPECT_FALSE(result->getReferenceRepo(ref, "doc"));
 }
 
 TEST(OSTreeRepoTest, matchRemoteByPriority_FallbackToLowerPriority)
@@ -1641,8 +1851,7 @@ namespace {
 TEST_F(RepoTest, exportAppBinariesCreatesDefaultAppidScript)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     api::types::v1::RepositoryCacheLayersItem item{
         .commit = "bin-commit",
@@ -1677,8 +1886,7 @@ TEST_F(RepoTest, exportAppBinariesCreatesDefaultAppidScript)
 TEST_F(RepoTest, exportAppBinariesExportsFullCommandArray)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     api::types::v1::RepositoryCacheLayersItem item{
         .commit = "bin-commit",
@@ -1710,8 +1918,7 @@ TEST_F(RepoTest, exportAppBinariesExportsFullCommandArray)
 TEST_F(RepoTest, exportAppBinariesSkipsWhenCommandEmpty)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     api::types::v1::RepositoryCacheLayersItem item{
         .commit = "no-cmd-commit",
@@ -1747,8 +1954,7 @@ TEST_F(RepoTest, exportAppBinariesSkipsWhenCommandEmpty)
 TEST_F(RepoTest, exportAppBinariesSkipsNonBinaryModule)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     api::types::v1::RepositoryCacheLayersItem item{
         .commit = "develop-commit",
@@ -1772,8 +1978,7 @@ TEST_F(RepoTest, exportAppBinariesSkipsNonBinaryModule)
 TEST_F(RepoTest, exportAppBinariesIdempotentUpsert)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     auto entriesDir = tempDir.path() / "entries";
     auto binDir = entriesDir / "bin";
@@ -1822,11 +2027,10 @@ TEST_F(RepoTest, exportAppBinariesIdempotentUpsert)
     }
 }
 
-TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScripts)
+TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScriptsWithoutLayerDirectory)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     const std::string commit = "unexport-bin-commit";
     auto layerDir = tempDir.path() / "layers" / commit;
@@ -1855,9 +2059,12 @@ TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScripts)
       { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
     cache["layers"] = nlohmann::json::array({ layer });
     cache["ll-version"] = "1.0.0";
-    cache["version"] = "2";
+    cache["version"] = "3";
+    for (auto &item : cache["layers"]) {
+        item["state"] = "ready";
+    }
     std::ofstream(tempDir.path() / "states.json") << cache.dump();
-    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+    ASSERT_TRUE(ostreeRepo->loadCache().has_value());
 
     auto entriesDir = tempDir.path() / "entries";
     auto binDir = entriesDir / "bin";
@@ -1874,7 +2081,9 @@ TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScripts)
     EXPECT_TRUE(fs::is_symlink(binDir / "com.example.unexport"));
     EXPECT_TRUE(fs::exists(appBinDir / "com.example.unexport"));
 
-    auto result = ostreeRepo->unexportAppEntries(entriesDir, { layerDir });
+    ASSERT_GT(fs::remove_all(layerDir), 0);
+
+    auto result = ostreeRepo->unexportAppEntries(entriesDir, { layer.get<LayerItem>() });
     ASSERT_TRUE(result.has_value()) << result.error().message();
 
     // The wrapper symlink and the per-app script directory are removed.
@@ -1886,8 +2095,7 @@ TEST_F(RepoTest, unexportAppEntriesRemovesBinaryScripts)
 TEST_F(RepoTest, unexportKeepsWrapperWhenAnotherLayerOfSameAppRemains)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     // Two layers of the same app id (e.g. an upgrade from v1 to v2).
     const std::string oldCommit = "unexport-old-commit";
@@ -1910,18 +2118,22 @@ TEST_F(RepoTest, unexportKeepsWrapperWhenAnotherLayerOfSameAppRemains)
         { "size", 0 },
         { "version", "2.0.0" },
     };
-    std::ofstream(oldLayerDir / "info.json") << infoJson.dump();
-
-    nlohmann::json oldLayer{ { "commit", oldCommit }, { "repo", "stable" }, { "info", infoJson } };
+    auto oldInfo = infoJson;
+    oldInfo["version"] = "1.0.0";
+    std::ofstream(oldLayerDir / "info.json") << oldInfo.dump();
+    nlohmann::json oldLayer{ { "commit", oldCommit }, { "repo", "stable" }, { "info", oldInfo } };
     nlohmann::json newLayer{ { "commit", newCommit }, { "repo", "stable" }, { "info", infoJson } };
     nlohmann::json cache;
     cache["config"] = nlohmann::json::object(
       { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
     cache["layers"] = nlohmann::json::array({ oldLayer, newLayer });
     cache["ll-version"] = "1.0.0";
-    cache["version"] = "2";
+    cache["version"] = "3";
+    for (auto &item : cache["layers"]) {
+        item["state"] = "ready";
+    }
     std::ofstream(tempDir.path() / "states.json") << cache.dump();
-    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+    ASSERT_TRUE(ostreeRepo->loadCache().has_value());
 
     auto entriesDir = tempDir.path() / "entries";
     auto binDir = entriesDir / "bin";
@@ -1933,7 +2145,7 @@ TEST_F(RepoTest, unexportKeepsWrapperWhenAnotherLayerOfSameAppRemains)
                        binDir / "com.example.upgrade");
 
     // Unexport only the old layer, as an upgrade does after apply(new).
-    auto result = ostreeRepo->unexportAppEntries(entriesDir, { oldLayerDir });
+    auto result = ostreeRepo->unexportAppEntries(entriesDir, { oldLayer.get<LayerItem>() });
     ASSERT_TRUE(result.has_value()) << result.error().message();
 
     // The wrapper must be kept because the new version still exists.
@@ -1945,8 +2157,7 @@ TEST_F(RepoTest, unexportKeepsWrapperWhenAnotherLayerOfSameAppRemains)
 TEST_F(RepoTest, unexportRemovesWrapperWhenAllLayersOfAppRemoved)
 {
     TempDir tempDir;
-    auto config = api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path(), config);
+    auto ostreeRepo = std::make_unique<MockOstreeRepo>(tempDir.path());
 
     // Two modules (binary + develop) of one app, both removed in the same unexport batch.
     const std::string binCommit = "unexport-bin-module";
@@ -1985,9 +2196,12 @@ TEST_F(RepoTest, unexportRemovesWrapperWhenAllLayersOfAppRemoved)
       { { "defaultRepo", "" }, { "repos", nlohmann::json::array() }, { "version", 2 } });
     cache["layers"] = nlohmann::json::array({ binLayer, devLayer });
     cache["ll-version"] = "1.0.0";
-    cache["version"] = "2";
+    cache["version"] = "3";
+    for (auto &item : cache["layers"]) {
+        item["state"] = "ready";
+    }
     std::ofstream(tempDir.path() / "states.json") << cache.dump();
-    ASSERT_TRUE(ostreeRepo->initCache(false).has_value());
+    ASSERT_TRUE(ostreeRepo->loadCache().has_value());
 
     auto entriesDir = tempDir.path() / "entries";
     auto binDir = entriesDir / "bin";
@@ -1999,7 +2213,9 @@ TEST_F(RepoTest, unexportRemovesWrapperWhenAllLayersOfAppRemoved)
                        binDir / "com.example.modules");
 
     // Both layers are removed together: this is the last layer of the app.
-    auto result = ostreeRepo->unexportAppEntries(entriesDir, { binLayerDir, devLayerDir });
+    auto result =
+      ostreeRepo->unexportAppEntries(entriesDir,
+                                     { binLayer.get<LayerItem>(), devLayer.get<LayerItem>() });
     ASSERT_TRUE(result.has_value()) << result.error().message();
 
     EXPECT_FALSE(fs::exists(binDir / "com.example.modules"));
@@ -2054,9 +2270,7 @@ TEST_F(RepoTest, exportDirRewritesDesktopDbusSystemdAndContextMenuEntries)
       << "[Service]\nExecStart=/usr/bin/ll-cli run org.test.app -- /bin/test\n";
     fs::create_hard_link(alreadyRewrittenOrigin, anchors / alreadyRewritten.filename());
 
-    const auto config =
-      api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 };
-    MockOstreeRepo repo(root / "repo", config);
+    MockOstreeRepo repo(root / "repo");
     const auto entries = root / "repo" / "entries";
     fs::create_directories(entries);
     repo.wrapGetOverlayShareDirFunc = [entries]() {
@@ -2162,10 +2376,8 @@ UploadInfoPtr makeUploadInfoResponse(int code,
 class PushRepoMock : public repo::OSTreeRepo
 {
 public:
-    PushRepoMock(const std::filesystem::path &path,
-                 api::types::v1::RepoConfigV2 config =
-                   api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
-        : repo::OSTreeRepo(path, std::move(config))
+    explicit PushRepoMock(const std::filesystem::path &path)
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -2182,9 +2394,8 @@ public:
 class LatestRepoMock : public repo::OSTreeRepo
 {
 public:
-    LatestRepoMock(const std::filesystem::path &path)
-        : repo::OSTreeRepo(
-            path, api::types::v1::RepoConfigV2{ .defaultRepo = "", .repos = {}, .version = 2 })
+    explicit LatestRepoMock(const std::filesystem::path &path)
+        : repo::OSTreeRepo(path)
     {
     }
 
@@ -2459,30 +2670,40 @@ TEST(OSTreeRepoTest, CleanKeepsReservedRefsAndRemovesOthers)
     TempDir tempDir;
     const auto repoRoot = tempDir.path() / "repo-root";
     std::filesystem::create_directories(repoRoot);
-    auto repo = OSTreeRepo::create(repoRoot, createRepoConfig());
+    auto repo = OSTreeRepo::loadOrCreate(repoRoot, createRepoConfig());
     ASSERT_TRUE(repo) << repo.error().message();
 
     const auto reservedLayer =
       makeLayerDirectory(tempDir, "reserved-layer", "org.example.keep", "1.0.0.0");
     const auto removedLayer =
       makeLayerDirectory(tempDir, "removed-layer", "org.example.drop", "1.0.0.0");
-    auto reserved = repo->get()->importLayerDir(package::LayerDir{ reservedLayer });
+    auto imported = (*repo)->importLayerDir(package::LayerDir{ reservedLayer });
+    ASSERT_TRUE(imported) << imported.error().message();
+    imported = (*repo)->importLayerDir(package::LayerDir{ removedLayer });
+    ASSERT_TRUE(imported) << imported.error().message();
+
+    auto reservedRef = package::Reference::parse("main:org.example.keep/1.0.0.0/x86_64");
+    ASSERT_TRUE(reservedRef) << reservedRef.error().message();
+    auto removedRef = package::Reference::parse("main:org.example.drop/1.0.0.0/x86_64");
+    ASSERT_TRUE(removedRef) << removedRef.error().message();
+
+    auto reserved = (*repo)->getLayerItem(*reservedRef);
     ASSERT_TRUE(reserved) << reserved.error().message();
-    auto removed = repo->get()->importLayerDir(package::LayerDir{ removedLayer });
+    auto removed = (*repo)->getLayerItem(*removedRef);
     ASSERT_TRUE(removed) << removed.error().message();
 
-    const auto ostreeRepoDir = repo->get()->getRepoDir() / "repo";
+    const auto ostreeRepoDir = repoRoot / "repo";
     auto before = listRefCommits(ostreeRepoDir);
     ASSERT_EQ(before.size(), 2);
     EXPECT_THAT(before, ::testing::UnorderedElementsAre(reserved->commit, removed->commit));
 
-    auto kept = repo->get()->clean({ *reserved });
+    auto kept = (*repo)->clean({ *reserved });
     ASSERT_TRUE(kept) << kept.error().message();
     auto afterReservedClean = listRefCommits(ostreeRepoDir);
     ASSERT_EQ(afterReservedClean.size(), 1);
     EXPECT_EQ(afterReservedClean.front(), reserved->commit);
 
-    auto empty = repo->get()->clean({});
+    auto empty = (*repo)->clean({});
     ASSERT_TRUE(empty) << empty.error().message();
     EXPECT_TRUE(listRefCommits(ostreeRepoDir).empty());
 }
@@ -2497,6 +2718,7 @@ TEST(OSTreeRepoTest, LatestRemoteReferenceReturnsNewestPackageRepo)
             .channel = "main",
             .id = "org.example.app",
             .kind = "app",
+            .packageInfoV2Module = "binary",
             .version = version,
         };
     };
@@ -2515,6 +2737,48 @@ TEST(OSTreeRepoTest, LatestRemoteReferenceReturnsNewestPackageRepo)
     ASSERT_TRUE(result) << result.error().message();
     EXPECT_EQ(result->repo.name, "stable");
     EXPECT_EQ(result->reference.toString(), "main:org.example.app/3.0.0.0/x86_64");
+}
+
+TEST(OSTreeRepoTest, LatestRemoteReferenceResolvesTheRequestedModulesSource)
+{
+    TempDir tempDir;
+    LatestRepoMock mockRepo(tempDir.path());
+    const auto fuzzy = package::FuzzyReference::parse("org.example.app").value();
+    const auto makePackage = [](const std::string &module) {
+        return api::types::v1::PackageInfoV2{
+            .arch = { "x86_64" },
+            .channel = "main",
+            .id = "org.example.app",
+            .kind = "runtime",
+            .packageInfoV2Module = module,
+            .version = "1.0.0.0",
+        };
+    };
+    for (const std::string mainModule : { "binary", "runtime" }) {
+        SCOPED_TRACE(mainModule);
+        EXPECT_CALL(mockRepo, matchRemoteByPriority(_, _))
+          .Times(3)
+          .WillRepeatedly([&](const auto &, const auto &) {
+              repo::RemotePackages candidates;
+              auto newer = makePackage("develop");
+              newer.version = "2.0.0.0";
+              candidates.addPackages({ .name = "extra", .priority = 10 },
+                                     { makePackage("develop"), newer });
+              candidates.addPackages({ .name = "main", .priority = 10 },
+                                     { makePackage(mainModule) });
+              return utils::error::Result<repo::RemotePackages>{ std::move(candidates) };
+          });
+        auto main = mockRepo.latestRemoteReference(fuzzy);
+        ASSERT_TRUE(main) << main.error().message();
+        EXPECT_EQ(main->repo.name, "main");
+        auto extra = mockRepo.latestRemoteReference(fuzzy, "develop");
+        ASSERT_TRUE(extra) << extra.error().message();
+        EXPECT_EQ(extra->repo.name, "extra");
+        auto missing = mockRepo.latestRemoteReference(fuzzy, "doc");
+        ASSERT_FALSE(missing);
+        EXPECT_NE(missing.error().message().find("requested module not found"), std::string::npos);
+        testing::Mock::VerifyAndClearExpectations(&mockRepo);
+    }
 }
 
 TEST(OSTreeRepoTest, LatestRemoteReferencePropagatesErrors)
@@ -2544,9 +2808,10 @@ TEST(OSTreeRepoTest, LatestRemoteReferenceRejectsEmptyResultsAndInvalidPackages)
       .WillOnce(Return(::testing::ByMove(repo::RemotePackages{})))
       .WillOnce([](const package::FuzzyReference &, const std::optional<api::types::v1::Repo> &) {
           repo::RemotePackages packages;
-          packages.addPackages(
-            api::types::v1::Repo{ .name = "stable" },
-            { api::types::v1::PackageInfoV2{ .id = "org.example.app", .version = "1.0.0.0" } });
+          packages.addPackages(api::types::v1::Repo{ .name = "stable" },
+                               { api::types::v1::PackageInfoV2{ .id = "org.example.app",
+                                                                .packageInfoV2Module = "binary",
+                                                                .version = "1.0.0.0" } });
           return packages;
       });
 

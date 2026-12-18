@@ -14,6 +14,7 @@ namespace linglong::builder {
 class BuilderMock : public Builder
 {
 public:
+    using Builder::Builder;
     using Builder::builderHelperPath;
     using Builder::buildStageBuild;
     using Builder::buildStageCommit;
@@ -23,6 +24,7 @@ public:
     using Builder::buildStagePrepare;
     using Builder::buildStagePullDependency;
     using Builder::commitToLocalRepo;
+    using Builder::fetchProjectDependency;
     using Builder::fixLocaltimeInOverlay;
     using Builder::generateAppConf;
     using Builder::generateBuildDependsScript;
@@ -64,7 +66,7 @@ private:
             .version = 2,
         };
         static auto testDir = std::make_unique<TempDir>("linglong-builder-test-");
-        auto ret = linglong::repo::OSTreeRepo::create(testDir->path(), tempRepoConfig);
+        auto ret = linglong::repo::OSTreeRepo::loadOrCreate(testDir->path(), tempRepoConfig);
         EXPECT_TRUE(ret.has_value()) << ret.error().message();
         static linglong::repo::OSTreeRepo *repo = std::move(ret).value().release();
         return *repo;

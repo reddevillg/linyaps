@@ -1034,7 +1034,8 @@
         "Install",
         "Uninstall",
         "Upgrade",
-        "Downgrade"
+        "Downgrade",
+        "Overwrite"
       ]
     },
     "PackageManager1RequestInteractionAdditionalMessage": {
@@ -1664,6 +1665,16 @@
         },
         "app": {
           "type": "string"
+        },
+        "modules": {
+          "description": "Exact module commits selected for each full reference",
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
         },
         "extensions": {
           "type": "object",

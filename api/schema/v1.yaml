@@ -779,7 +779,7 @@ $defs:
         type: integer
   InteractionMessageType:
     description: To identify what message to print during interaction.
-    enum: ['Unknown', 'Install', 'Uninstall', 'Upgrade', 'Downgrade']
+    enum: ['Unknown', 'Install', 'Uninstall', 'Upgrade', 'Downgrade', 'Overwrite']
   PackageManager1RequestInteractionAdditionalMessage:
     type: object
     description: fill ref string to additional message in requestInteraction
@@ -1232,6 +1232,13 @@ $defs:
         type: string
       app:
         type: string
+      modules:
+        description: Exact module commits selected for each full reference
+        type: object
+        additionalProperties:
+          type: object
+          additionalProperties:
+            type: string
       extensions:
         type: object
         additionalProperties:
