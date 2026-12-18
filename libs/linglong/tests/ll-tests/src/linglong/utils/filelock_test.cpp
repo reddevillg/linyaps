@@ -396,7 +396,8 @@ int runFileLockHelper(const std::vector<std::string> &arguments)
 {
     if (arguments.size() != 2
         || (arguments[0] != "write-busy" && arguments[0] != "timeout"
-            && arguments[0] != "read-shared" && arguments[0] != "write-exclusive")) {
+            && arguments[0] != "read-shared" && arguments[0] != "write-exclusive"
+            && arguments[0] != "write-available")) {
         std::cerr << "invalid filelock helper arguments\n";
         return 2;
     }
@@ -431,7 +432,7 @@ int runFileLockHelper(const std::vector<std::string> &arguments)
         return 1;
     }
 
-    return check(lock->tryLock(LockType::Write), false) ? 0 : 1;
+    return check(lock->tryLock(LockType::Write), arguments[0] == "write-available") ? 0 : 1;
 }
 
 } // namespace linglong::test
