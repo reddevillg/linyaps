@@ -33,6 +33,10 @@ using nlohmann::json;
 */
 struct RepositoryCacheMergedItem {
 /**
+* this merge generation is the currently published application view
+*/
+std::optional<bool> active;
+/**
 * binary module ostree commit hash
 */
 std::optional<std::string> binaryCommit;
@@ -41,7 +45,11 @@ std::optional<std::string> binaryCommit;
 */
 std::vector<std::string> commits;
 /**
-* binary module ostree commit hash
+* obsolete merge generation awaiting removal after its reference is unused
+*/
+std::optional<bool> deleted;
+/**
+* hash of the ordered commits forming this merge generation
 */
 std::string id;
 /**

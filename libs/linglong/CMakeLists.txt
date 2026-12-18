@@ -112,6 +112,7 @@ pfl_add_library(
   src/linglong/repo/config.h
   src/linglong/repo/http2.cpp
   src/linglong/repo/http2.h
+  src/linglong/repo/layer_utils.h
   src/linglong/repo/migrate.cpp
   src/linglong/repo/migrate.h
   src/linglong/repo/ostree_repo.cpp
